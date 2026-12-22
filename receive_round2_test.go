@@ -323,10 +323,10 @@ type receiveRound2SnapshotStore struct {
 	gateOnce sync.Once
 }
 
-func (s *receiveRound2SnapshotStore) Get(ctx context.Context, sequence int32) (Request, bool) {
-	request, found := s.RequestStore.Get(ctx, sequence)
+func (s *receiveRound2SnapshotStore) Get(ctx context.Context, sequence RequestKey) (Request, bool, error) {
+	request, found, _ := s.RequestStore.Get(ctx, sequence)
 	s.gateOnce.Do(func() { close(s.captured); <-s.release })
-	return request, found
+	return request, found, ctx.Err()
 }
 
 func TestLifecycleResponseSurvivesPendingWriteTransition(t *testing.T) {
@@ -345,7 +345,7 @@ func TestLifecycleResponseSurvivesPendingWriteTransition(t *testing.T) {
 			p := pdu.NewSubmitSM()
 			p.SetSequenceNumber(76)
 			pending := trx.out.newRequest(p)
-			if err := store.Set(context.Background(), pending); err != nil {
+			if err := store.Reserve(context.Background(), pending); err != nil {
 				t.Fatal(err)
 			}
 			// The request is on the wire; only its metadata is still pending.
@@ -371,7 +371,7 @@ func TestLifecycleResponseSurvivesPendingWriteTransition(t *testing.T) {
 					t.Fatal(err)
 				}
 				written.ID++
-				if err := store.Set(context.Background(), written); err != nil {
+				if err := store.Reserve(context.Background(), written); err != nil {
 					t.Fatal(err)
 				}
 			case "replacement_owner":
@@ -379,28 +379,26 @@ func TestLifecycleResponseSurvivesPendingWriteTransition(t *testing.T) {
 					t.Fatal(err)
 				}
 				written.Owner++
-				if err := store.Set(context.Background(), written); err != nil {
+				if err := store.Reserve(context.Background(), written); err != nil {
 					t.Fatal(err)
 				}
 			}
 			release()
 			receiveLifecycleSignal(t, done, "response completion did not finish")
-			current, exists := store.RequestStore.Get(context.Background(), 76)
+			current, exists, _ := store.RequestStore.Get(context.Background(), written.Key())
 			select {
 			case response := <-completed:
-				if change != "written" {
-					t.Fatalf("response completed a replacement reservation after %s", change)
-				}
-				if exists || !response.OriginalRequest.TimeSent.Equal(pending.TimeSent) {
-					t.Fatal("successful write transition lost the response or retained its reservation")
+				if response.OriginalRequest.ID != pending.ID || response.OriginalRequest.Owner != pending.Owner {
+					t.Fatal("response claimed replacement")
 				}
 			default:
-				if change == "written" {
-					t.Fatal("pending-to-written timestamp change discarded the matching response")
-				}
-				if !exists || current.ID != written.ID || current.Owner != written.Owner {
-					t.Fatal("response removed a replacement reservation")
-				}
+				t.Fatal("matching response lost its local claim")
+			}
+			if change == "written" && exists {
+				t.Fatal("answered request retained")
+			}
+			if change != "written" && (!exists || current.ID != written.ID || current.Owner != written.Owner) {
+				t.Fatal("response removed replacement")
 			}
 		})
 	}

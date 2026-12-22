@@ -25,57 +25,118 @@ var connectionGeneration atomic.Uint64
 var requestIdentity atomic.Uint64
 
 type outboundPDU struct {
-	pdu      pdu.PDU
-	request  Request
-	reserved bool
+	frame           []byte
+	encodeErr       error
+	queuedAt        time.Time
+	native, tracked bool
+	pdu             pdu.PDU
+	request         Request
+	reserved        bool
 }
 
 type transmittable struct {
-	callbacks      callbackScope
-	settings       Settings
-	wg             sync.WaitGroup
-	reclaimWG      sync.WaitGroup
-	writerID       atomic.Uint64
-	ownerOnce      sync.Once
-	ownerState     *requestOwnerState
-	reclaimMu      sync.Mutex
-	reclaimRunning bool
-	nextReclaim    time.Time
-	input          chan outboundPDU
-	queueSpace     chan struct{}
-	conn           *Connection
-	started        chan struct{}
-	startOnce      sync.Once
-	aliveState     int32
-	pendingWrite   int32
-	requestStore   RequestStore
-	owner          uint64
-	lineage        *requestLineage
-	submitMu       sync.Mutex
-	submitWG       sync.WaitGroup
-	stopOnce       sync.Once
-	stopped        chan struct{}
-	done           chan struct{}
-	closeErr       error
-	requestClose   func(State)
-	lastEnquiry    Request // Writer-owned; housekeeping retires the last application enquiry.
+	stopCtx         context.Context
+	cancelStore     context.CancelFunc
+	generator       SequenceGenerator
+	warned          atomic.Bool
+	cause           atomic.Pointer[error]
+	activity        atomic.Int64
+	keepaliveGate   <-chan struct{}
+	bytesMu         sync.Mutex
+	pendingBytes    int64
+	bytesChanged    chan struct{}
+	cleanupOnce     sync.Once
+	cleanupDeadline time.Time
+	callbacks       callbackScope
+	settings        Settings
+	wg              sync.WaitGroup
+	reclaimWG       sync.WaitGroup
+	writerID        atomic.Uint64
+	ownerOnce       sync.Once
+	ownerState      *requestOwnerState
+	reclaimMu       sync.Mutex
+	reclaimRunning  bool
+	nextReclaim     time.Time
+	input           chan outboundPDU
+	queueSpace      chan struct{}
+	conn            *Connection
+	started         chan struct{}
+	startOnce       sync.Once
+	aliveState      int32
+	pendingWrite    int32
+	requestStore    RequestStore
+	owner           uint64
+	lineage         *requestLineage
+	submitMu        sync.Mutex
+	submitWG        sync.WaitGroup
+	stopOnce        sync.Once
+	stopped         chan struct{}
+	done            chan struct{}
+	closeErr        error
+	requestClose    func(State)
+	onWriteFailure  func(error)
+	lastEnquiry     Request // Writer-owned, for successive application enquiries only.
 }
 
 func newTransmittable(conn *Connection, settings Settings, requestStore RequestStore) *transmittable {
-	owner := connectionGeneration.Add(1)
-	return &transmittable{lineage: &requestLineage{id: owner}, settings: settings, conn: conn, input: make(chan outboundPDU, 1), queueSpace: make(chan struct{}, 1), started: make(chan struct{}), stopped: make(chan struct{}), done: make(chan struct{}), requestStore: requestStore, owner: owner}
+	if settings.metrics == nil {
+		settings.metrics = &metrics{}
+	}
+	size := settings.SubmitQueueSize
+	if size <= 0 {
+		size = 64
+	}
+	var id SessionID
+	var gen SequenceGenerator
+	if conn != nil {
+		id = conn.id
+		gen = conn.generator
+	}
+	if id == 0 {
+		id = nextSessionID()
+	}
+	if gen == nil && settings.NewSequenceGenerator != nil {
+		gen = settings.NewSequenceGenerator()
+	}
+	if isNil(gen) {
+		gen = NewSequenceGenerator(1)
+	}
+	owner := uint64(id)
+	t := &transmittable{
+		generator: gen, owner: owner, requestStore: requestStore,
+		lineage:  &requestLineage{id: owner, maxUnresolved: settings.MaxUnresolvedRequests},
+		settings: settings, conn: conn,
+		input: make(chan outboundPDU, size), queueSpace: make(chan struct{}, size),
+		started: make(chan struct{}), stopped: make(chan struct{}), done: make(chan struct{}),
+	}
+	t.stopCtx, t.cancelStore = context.WithCancel(context.Background())
+	t.activity.Store(t.now().UnixNano())
+	return t
+}
+
+func (t *transmittable) stopping() bool { return atomic.LoadInt32(&t.aliveState) != Alive }
+
+// halt closes admission and resolves native waiters without interrupting
+// a terminal response that still owns the transport.
+func (t *transmittable) halt(cause error) {
+	t.submitMu.Lock()
+	if !t.stopping() {
+		t.setCause(cause)
+		atomic.StoreInt32(&t.aliveState, Closed)
+		close(t.stopped)
+	}
+	t.submitMu.Unlock()
+	t.closeNative()
 }
 
 func (t *transmittable) stop(state State) {
 	t.stopOnce.Do(func() {
-		t.submitMu.Lock()
-		atomic.StoreInt32(&t.aliveState, Closed)
-		close(t.stopped)
-		t.submitMu.Unlock()
+		t.halt(ErrConnectionClosing)
+		t.cancelStore()
 		// Interrupt pending transport operations before waiting for either worker.
 		if state != StoppingProcessOnly {
 			if state == ExplicitClosing {
-				t.conn.tryUnbind()
+				t.conn.tryUnbind(t.nextSequence)
 			}
 			t.closeErr = t.conn.Close()
 		} else {
@@ -119,98 +180,202 @@ func (t *transmittable) closing(state State) {
 	}
 }
 
+type submitMode uint8
+
+const (
+	// submitAsync delivers encoding errors through the writer callback.
+	submitAsync submitMode = iota
+	submitChecked
+	submitTry
+)
+
 func (t *transmittable) Submit(p pdu.PDU) error { return t.SubmitContext(context.Background(), p) }
-func (t *transmittable) SubmitContext(ctx context.Context, p pdu.PDU) (err error) {
-	if err := ctx.Err(); err != nil {
-		return err
+func (t *transmittable) SubmitContext(ctx context.Context, p pdu.PDU) error {
+	_, err := t.submit(ctx, p, submitAsync, nil, nil)
+	return err
+}
+
+func (t *transceivable) TrySubmit(p pdu.PDU) error {
+	_, err := t.out.submit(context.Background(), p, submitTry, nil, nil)
+	return err
+}
+
+func (t *transmittable) submit(ctx context.Context, p pdu.PDU, mode submitMode, waiter chan transactionResult, frame []byte) (r Request, err error) {
+	try := mode == submitTry
+	if isNil(ctx) {
+		return r, errors.New("nil context")
+	}
+	if err = ctx.Err(); err != nil {
+		return
 	}
 	t.submitMu.Lock()
 	if atomic.LoadInt32(&t.aliveState) != Alive {
 		t.submitMu.Unlock()
-		return ErrConnectionClosing
-	}
-	// A nil handler response must never wait for outbound capacity.
-	if p == nil {
-		t.submitMu.Unlock()
-		return nil
+		return r, ErrConnectionClosing
 	}
 	t.submitWG.Add(1)
 	atomic.AddInt32(&t.pendingWrite, 1)
 	t.submitMu.Unlock()
 	defer t.submitWG.Done()
 	defer atomic.AddInt32(&t.pendingWrite, -1)
-	queued := outboundPDU{pdu: p}
-	var callerID uint64
-	if t.tracks(p) {
-		if t.lineage.orphaned.Load() {
+	if isNil(p) {
+		return r, errors.New("nil PDU")
+	}
+	if err = t.conn.validateOptionalParameters(p); err != nil {
+		return r, err
+	}
+	stored := t.tracks(p)
+	track := stored || waiter != nil
+	q := outboundPDU{pdu: p, native: waiter != nil, tracked: track}
+	var caller uint64
+	if uint32(p.GetHeader().CommandID)>>31 == 0 {
+		if stored && t.lineage.orphaned.Load() {
 			t.reclaimDeadRequests()
 		}
-		// SMPP v3.4 §§3.2.1, 5.1.4: reserve unique correlation before accepting
-		// the PDU for transport; a duplicate must not reach the socket.
-		queued.request = t.newRequest(p)
-		if err = t.rememberRequest(queued.request); err != nil {
-			return err
-		}
-		storeCtx, cancel := context.WithTimeout(ctx, t.settings.StoreAccessTimeOut)
-		err = t.requestStore.Set(storeCtx, queued.request)
-		cancel()
-		if err != nil {
-			// A remote Set may have committed before its acknowledgement failed.
-			abandonRequest(queued.request)
-			_, cleanupErr := t.deleteRequest(queued.request)
-			if cleanupErr != nil {
-				t.lineage.orphaned.Store(true)
-				return errors.Join(err, cleanupErr)
+		native := !stored && waiter != nil
+		if native || (try && !stored && p.CanResponse()) {
+			t.trackRequestOwner()
+			if err = t.takePermit(ctx, p.GetSequenceNumber(), &caller, try); err != nil {
+				return
 			}
-			return err
-		}
-		queued.reserved = true
-		defer func() {
-			if err != nil {
-				releaseRequestPermit(queued.request)
-				// A failed admission never became an accepted outbound PDU. If
-				// cleanup must be retried, retain that distinction across rebinds.
-				_, deleteErr := t.deleteRequest(queued.request)
-				if deleteErr != nil {
-					abandonRequest(queued.request)
-					t.lineage.orphaned.Store(true)
-					err = errors.Join(err, deleteErr)
+			if t.stopping() || ctx.Err() != nil {
+				<-t.ownerState.permits
+				if t.stopping() {
+					return r, ErrConnectionClosing
 				}
+				return r, ctx.Err()
+			}
+			if !native {
+				defer func() { <-t.ownerState.permits }()
+			}
+		}
+		r, err = t.reserveSequence(p, track, waiter)
+		if err != nil {
+			if native {
+				<-t.ownerState.permits
+			}
+			return
+		}
+		q.request = r
+		defer func() {
+			if err == nil {
+				return
+			}
+			if !track {
+				t.releaseTransient(r)
+				return
+			}
+			if !q.reserved {
+				forgetRequest(r)
+				return
+			}
+			releaseRequestPermit(r)
+			if waiter != nil && atomic.LoadInt32(&t.aliveState) != Alive {
+				abandonRequest(r)
+				return
+			}
+			_, cleanupErr := t.deleteRequest(r)
+			if cleanupErr != nil {
+				abandonRequest(r)
+				t.settings.metrics.StoreErrors.Add(1)
+				err = errors.Join(err, cleanupErr)
 			}
 		}()
-		if _, enquiry := p.(*pdu.EnquireLink); !enquiry {
-			var pending bool
-			pending, err = t.acquireRequestPermit(ctx, queued.request, &callerID)
-			if err != nil || !pending {
-				return err
+	}
+	if waiter != nil && r.ID == 0 {
+		return r, errors.New("request has no sequence reservation")
+	}
+	if frame == nil {
+		frame, q.encodeErr = encodeFrame(p)
+	}
+	if q.encodeErr != nil {
+		t.settings.metrics.EncodeErrors.Add(1)
+		if t.settings.Observability.Hooks.OnError != nil || t.settings.Observability.Logger != nil {
+			invokeExternalCallback(&t.callbacks, func() { t.settings.Observability.failure(SessionID(t.owner), q.encodeErr) })
+		}
+		if mode != submitAsync {
+			return r, q.encodeErr
+		}
+	}
+	q.frame = frame
+	if err = t.takeBytes(ctx, int64(len(frame)), try, &caller); err != nil {
+		return
+	}
+	defer func() {
+		if err != nil {
+			t.releaseBytes(int64(len(frame)))
+		}
+	}()
+	if track {
+		_, enquiry := p.(*pdu.EnquireLink)
+		if stored && (!enquiry || waiter != nil) {
+			if _, err = t.acquireRequestPermit(ctx, r, &caller, try); err != nil {
+				return
+			}
+		}
+		if try && stored && !enquiry {
+			storeCtx, cancel := context.WithTimeout(ctx, t.settings.StoreAccessTimeOut)
+			foreign, countErr := t.requestStore.WrittenLength(storeCtx, t.owner)
+			cancel()
+			if countErr != nil {
+				t.settings.metrics.StoreErrors.Add(1)
+				return r, countErr
+			}
+			if foreign+t.writtenCount() >= t.settings.MaxWindowSize {
+				t.settings.metrics.WindowFull.Add(1)
+				t.pressure(r.GetSequenceNumber(), ErrWindowsFull)
+				return r, ErrWindowsFull
+			}
+		}
+		if try && len(t.input) == cap(t.input) {
+			return r, ErrSubmitQueueFull
+		}
+		if stored {
+			storeCtx, cancel := context.WithTimeout(ctx, t.settings.StoreAccessTimeOut)
+			q.reserved = true
+			stop := context.AfterFunc(t.stopCtx, cancel)
+			err = t.reserveStore(storeCtx, r, frame)
+			stop()
+			cancel()
+			if err != nil && atomic.LoadInt32(&t.aliveState) != Alive {
+				err = ErrConnectionClosing
+			}
+			if err != nil {
+				if errors.Is(err, ErrSequenceInUse) {
+					q.reserved = false
+				} else {
+					abandonRequest(r)
+					t.settings.metrics.StoreErrors.Add(1)
+				}
+				return
 			}
 		}
 	}
-	if admitted, enqueueErr := t.tryEnqueue(ctx, queued); admitted || enqueueErr != nil {
-		return enqueueErr
+	q.queuedAt = time.Now()
+	if admitted, e := t.tryEnqueue(ctx, q); admitted || e != nil {
+		return r, e
 	}
-	// Only the full-queue slow path needs goroutine identity. Ordinary producers
-	// retain backpressure; the writer cannot wait for itself to drain the queue.
-	release, allowed := t.beginSubmitWait(&callerID, false)
+	if try {
+		return r, ErrSubmitQueueFull
+	}
+	release, allowed := t.beginSubmitWait(&caller, false)
 	if !allowed {
-		return ErrSubmitQueueFull
+		return r, ErrSubmitQueueFull
 	}
 	defer release()
 	for {
 		select {
 		case <-t.stopped:
-			return ErrConnectionClosing
+			return r, ErrConnectionClosing
 		case <-ctx.Done():
-			return ctx.Err()
+			return r, ctx.Err()
 		case <-t.queueSpace:
 		}
-		if admitted, enqueueErr := t.tryEnqueue(ctx, queued); admitted || enqueueErr != nil {
+		if admitted, e := t.tryEnqueue(ctx, q); admitted || e != nil {
 			if !admitted {
-				// A canceled waiter consumed the capacity notification without
-				// filling the slot. Pass it on so another producer can proceed.
 				t.signalQueueSpace()
 			}
-			return enqueueErr
+			return r, e
 		}
 	}
 }
@@ -227,12 +392,15 @@ func (t *transmittable) tryEnqueue(ctx context.Context, queued outboundPDU) (boo
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	select {
-	case t.input <- queued:
-		return true, nil
-	default:
+	if len(t.input) == cap(t.input) {
 		return false, nil
 	}
+	if queued.tracked {
+		t.markQueued(queued.request)
+	}
+	t.settings.metrics.queued()
+	t.input <- queued
+	return true, nil
 }
 
 func (t *transmittable) signalQueueSpace() {
@@ -260,6 +428,7 @@ func (t *transmittable) start() {
 		}()
 	})
 }
+
 func (t *transmittable) awaitStarted() { t.start(); <-t.started }
 
 func (t *transmittable) submitError(p pdu.PDU, err error) {
@@ -267,16 +436,45 @@ func (t *transmittable) submitError(p pdu.PDU, err error) {
 		invokeCallback(&t.callbacks, func() { t.settings.OnSubmitError(p, err) })
 	}
 }
+
 func (t *transmittable) drain() {
 	for queued := range t.input {
+		t.settings.metrics.dequeued()
 		t.signalQueueSpace()
 		t.discardQueued(queued)
 	}
 }
+
+func (t *transmittable) cleanupContext() (context.Context, context.CancelFunc) {
+	t.cleanupOnce.Do(func() {
+		budget := t.settings.CleanupTimeout
+		if budget == 0 {
+			budget = t.settings.StoreAccessTimeOut
+		}
+		t.cleanupDeadline = time.Now().Add(budget)
+	})
+	return context.WithDeadline(context.Background(), t.cleanupDeadline)
+}
+
 func (t *transmittable) discardQueued(queued outboundPDU) {
+	t.releaseBytes(int64(len(queued.frame)))
+	if !queued.tracked {
+		t.releaseTransient(queued.request)
+	}
+	if queued.native {
+		return
+	}
 	if queued.reserved {
 		releaseRequestPermit(queued.request)
-		removed, err := t.deleteRequest(queued.request)
+		ctx, cancel := t.cleanupContext()
+		defer cancel()
+		var removed bool
+		err := ctx.Err()
+		if err == nil {
+			opCtx, opCancel := context.WithTimeout(ctx, t.settings.StoreAccessTimeOut)
+			removed, err = t.deleteRequestContext(opCtx, queued.request)
+			opCancel()
+		}
 		if err != nil {
 			// Drain owns this unsent completion even if store cleanup needs
 			// retrying later. Flush must not issue a second close callback.
@@ -291,13 +489,25 @@ func (t *transmittable) discardQueued(queued outboundPDU) {
 }
 
 func (t *transmittable) loop() {
-	var ticker *time.Ticker
+	gate := t.keepaliveGate
+	var timer *time.Timer
 	var tick <-chan time.Time
-	if t.settings.EnquireLink > 0 {
-		ticker = time.NewTicker(t.settings.EnquireLink)
-		tick = ticker.C
-		defer ticker.Stop()
+	k := t.settings.Keepalive
+	arm := func() {
+		tick = t.settings.tick
+		if k.Interval > 0 && tick == nil {
+			timer = time.NewTimer(k.Interval)
+			tick = timer.C
+		}
 	}
+	if gate == nil {
+		arm()
+	}
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	var cleanupTick <-chan time.Time
 	if t.settings.WindowedRequestTracking != nil {
 		interval := t.settings.ExpireCheckTimer
@@ -311,22 +521,49 @@ func (t *transmittable) loop() {
 	defer t.drain()
 	for {
 		var queued outboundPDU
-		var housekeeping bool
+
 		select {
 		case <-t.stopped:
 			return
+		case <-gate:
+			gate = nil
+			t.activity.Store(t.now().UnixNano())
+			arm()
+			continue
 		case <-cleanupTick:
 			if t.lineage.orphaned.Load() || t.pendingStoreCleanup() {
 				t.reclaimDeadRequests()
 			}
 			continue
-		case <-tick:
-			queued.pdu = pdu.NewEnquireLink()
-			housekeeping = true
+		case now := <-tick:
+			if timer != nil {
+				now = t.now()
+			}
+			if t.keepalive(now) {
+				return
+			}
+			if timer != nil {
+				// Wake at the response deadline even when it falls between probe ticks.
+				next := now.Add(k.Interval)
+				s := t.ownerState
+				s.mu.Lock()
+				if due := s.probeAt.Add(k.Interval); due.After(now) && due.Before(next) {
+					next = due
+				}
+				if s.probe != 0 && k.ResponseLimit > 0 {
+					if expires := s.probeAt.Add(k.ResponseLimit); expires.Before(next) {
+						next = expires
+					}
+				}
+				s.mu.Unlock()
+				timer.Reset(next.Sub(t.now()))
+			}
+			continue
 		case next, ok := <-t.input:
 			if !ok {
 				return
 			}
+			t.settings.metrics.dequeued()
 			t.signalQueueSpace()
 			queued = next
 		}
@@ -335,23 +572,24 @@ func (t *transmittable) loop() {
 			continue
 		}
 		if atomic.LoadInt32(&t.aliveState) != Alive {
-			if !housekeeping {
-				t.discardQueued(queued)
+			t.discardQueued(queued)
+			return
+		}
+		n, err := t.writeQueued(queued)
+		if t.stopping() && n == 0 && errors.Is(err, ErrConnectionClosing) {
+			// The reader may still be writing a terminal response.
+			if !queued.native {
+				t.submitError(p, err)
 			}
 			return
 		}
-		var n int
-		var err error
-		if housekeeping {
-			// Keepalive transport never depends on backend availability. It has no
-			// application reservation; retire any previous tracked enquiry first.
-			t.retireEnquiry()
-			n, err = t.writeTransport(p)
-		} else {
-			n, err = t.writeQueued(queued)
-		}
-		if housekeeping && atomic.LoadInt32(&t.aliveState) != Alive {
-			return
+		if queued.native && err != nil {
+			if n > 0 || t.conn.writeFailed.Load() {
+				t.setCause(err)
+				t.closing(ConnectionIssue)
+				return
+			}
+			continue
 		}
 		if t.check(p, n, err) {
 			return
@@ -363,7 +601,7 @@ func (t *transmittable) check(p pdu.PDU, n int, err error) (closing bool) {
 	if err == nil {
 		return false
 	}
-	if atomic.LoadInt32(&t.aliveState) != Alive {
+	if t.stopping() && t.onWriteFailure == nil {
 		err = errors.Join(ErrConnectionClosing, err)
 	}
 	// Encoding and a full window reject one PDU without damaging the stream.
@@ -373,6 +611,7 @@ func (t *transmittable) check(p pdu.PDU, n int, err error) (closing bool) {
 		t.submitError(p, err)
 	}
 	if closing {
+		t.setCause(err)
 		t.closing(ConnectionIssue)
 	}
 	return closing
@@ -381,6 +620,7 @@ func (t *transmittable) check(p pdu.PDU, n int, err error) (closing bool) {
 func (t *transmittable) owns(request Request) bool {
 	return request.Owner == 0 || request.Owner == t.owner
 }
+
 func (t *transmittable) flushRequests() {
 	defer t.retireRequestOwner()
 	if t.settings.WindowedRequestTracking == nil {
@@ -394,11 +634,15 @@ func (t *transmittable) flushRequests() {
 	for _, request := range requests {
 		known[request.ID] = true
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), t.settings.StoreAccessTimeOut)
+	ctx, cancel := t.cleanupContext()
 	var completed []Request
 	var failures []error
 	opCtx, opCancel := context.WithTimeout(ctx, t.settings.StoreAccessTimeOut)
-	for _, request := range t.requestStore.List(opCtx) {
+	listed, listErr := t.requestStore.List(opCtx)
+	if listErr != nil {
+		failures = append(failures, listErr)
+	}
+	for _, request := range listed {
 		// Owned requests come from the ledger. Keep supporting caller-installed
 		// legacy entries, which have no local owner identity.
 		if request.Owner == 0 || (request.Owner == t.owner && !known[request.ID] && t.lineage.discarded(request)) {
@@ -438,6 +682,7 @@ func (t *transmittable) flushRequests() {
 	for _, err := range failures {
 		t.reportStoreError(err)
 	}
+	t.settings.metrics.RequestsAbandoned.Add(int64(len(completed)))
 	if t.settings.OnClosePduRequest != nil {
 		for _, request := range completed {
 			invokeCallback(&t.callbacks, func() { t.settings.OnClosePduRequest(request.PDU) })
@@ -450,103 +695,203 @@ func (t *transmittable) tracks(p pdu.PDU) bool {
 }
 
 func (t *transmittable) newRequest(p pdu.PDU) Request {
-	return Request{PDU: p, TimeSent: time.Now(), Owner: t.owner, ID: requestIdentity.Add(1), Lineage: t.lineage.id}
+	return Request{PDU: p, Expected: expectedResponse(p), TimeSent: time.Now(), Owner: t.owner, ID: requestIdentity.Add(1), Lineage: t.lineage.id}
 }
 
 func (t *transmittable) write(p pdu.PDU) (int, error) {
 	return t.writeQueued(outboundPDU{pdu: p})
 }
 
-func (t *transmittable) writeQueued(queued outboundPDU) (n int, err error) {
-	p := queued.pdu
-	if !t.tracks(p) {
-		return t.writeTransport(p)
-	}
-	request, reserved := queued.request, queued.reserved
-	written := false
+func (t *transmittable) writeQueued(q outboundPDU) (n int, err error) {
+	p := q.pdu
+	r := q.request
+	stored := t.tracks(p)
+	tracked := stored || q.native
+	held := int64(len(q.frame))
 	defer func() {
-		if err == nil || !reserved || written {
-			return
-		}
-		releaseRequestPermit(request)
-		removed, deleteErr := t.deleteRequest(request)
-		if deleteErr != nil {
-			// Failure to clean up is not evidence that another completion won.
-			// Report this unsent PDU once, then retry cleanup without a callback.
-			abandonRequest(request)
-			t.lineage.orphaned.Store(true)
-			t.reportStoreError(deleteErr)
-			err = errors.Join(err, deleteErr)
-		} else {
-			if !removed {
-				err = &completedRequestError{err}
-			}
+		if held > 0 {
+			t.releaseBytes(held)
 		}
 	}()
+	async := !tracked && r.ID != 0 && p.CanResponse()
+	if !tracked && r.ID != 0 {
+		defer t.releaseTransient(r)
+	}
+	if atomic.LoadInt32(&t.aliveState) != Alive && r.ID == 0 {
+		return 0, ErrConnectionClosing
+	}
+	var started, settled bool
+	defer func() {
+		if settled || err == nil || !tracked || r.ID == 0 {
+			return
+		}
+		if q.native {
+			outcome := OutcomeWriteError
+			if n > 0 {
+				outcome = OutcomePartialWrite
+			} else if !started {
+				outcome = OutcomeRejected
+			}
+			t.failNative(r, outcome, err)
+			return
+		}
+		if !q.reserved {
+			return
+		}
+		releaseRequestPermit(r)
+		removed, deleteErr := t.deleteRequest(r)
+		if deleteErr != nil {
+			abandonRequest(r)
+			t.reportStoreError(deleteErr)
+			err = errors.Join(err, deleteErr)
+		} else if !removed {
+			err = &completedRequestError{err}
+		}
+	}()
+	if q.encodeErr != nil {
+		return 0, q.encodeErr
+	}
+	if q.frame == nil {
+		q.frame, err = encodeFrame(p)
+		if err != nil {
+			return
+		}
+	}
 	if atomic.LoadInt32(&t.aliveState) != Alive {
 		return 0, ErrConnectionClosing
 	}
-	// Length and reservation share a pre-write budget. A fresh budget starts
-	// after transport I/O; neither the write nor callbacks consume it.
-	ctx, cancel := context.WithTimeout(context.Background(), t.settings.StoreAccessTimeOut)
-	defer cancel()
 	_, enquiry := p.(*pdu.EnquireLink)
-	if t.lineage.orphaned.Load() {
-		t.reclaimDeadRequests()
-	}
-	if !enquiry {
-		length, countErr := t.requestStore.WrittenLength(ctx, t.owner)
-		if countErr != nil {
-			return 0, countErr
-		}
-		if length+t.writtenCount() >= int(t.settings.MaxWindowSize) {
+	if stored {
+		ctx, cancel := context.WithTimeout(context.Background(), t.settings.StoreAccessTimeOut)
+		defer cancel()
+		if t.lineage.orphaned.Load() {
 			t.reclaimDeadRequests()
-			return 0, ErrWindowsFull
+		}
+		if !enquiry {
+			length, countErr := t.requestStore.WrittenLength(ctx, t.owner)
+			if countErr != nil {
+				t.settings.metrics.StoreErrors.Add(1)
+				return 0, countErr
+			}
+			if length+t.writtenCount() >= t.settings.MaxWindowSize {
+				t.settings.metrics.WindowFull.Add(1)
+				t.pressure(p.GetSequenceNumber(), ErrWindowsFull)
+				t.reclaimDeadRequests()
+				return 0, ErrWindowsFull
+			}
+		}
+		if !q.reserved {
+			r = t.newRequest(p)
+			if err = t.rememberRequest(r); err != nil {
+				return
+			}
+			q.reserved = true
+			if err = t.reserveStore(ctx, r, q.frame); err != nil {
+				abandonRequest(r)
+				return
+			}
+		}
+		cancel()
+		if enquiry && !q.native {
+			t.retireEnquiry()
 		}
 	}
-	if !reserved {
-		request = t.newRequest(p)
-		if err = t.rememberRequest(request); err != nil {
-			return 0, err
+	// The phase changes under the connection write lock, immediately before Write.
+	start := time.Now()
+	n, err = t.conn.writeFrameWithTimeout(q.frame, t.settings.WriteTimeout, func() bool {
+		if t.stopping() || (tracked && !t.beginTransmission(r)) {
+			return false
 		}
-		reserved = true
-		err = t.requestStore.Set(ctx, request)
-		if err != nil {
-			abandonRequest(request)
-			return 0, err
+		if async {
+			t.ownerState.beginAsync(r)
+		}
+		started = true
+		start = time.Now()
+		return true
+	})
+	at := time.Now()
+	if err != nil && started && async {
+		s := t.ownerState
+		s.mu.Lock()
+		s.removeAsyncLocked(r.GetSequenceNumber())
+		s.mu.Unlock()
+	}
+	if held > 0 {
+		t.releaseBytes(held)
+		held = 0
+	}
+	if err == nil {
+		t.activity.Store(t.now().UnixNano())
+		if tracked {
+			t.rememberWritten(r, at)
+		}
+		if stored && enquiry && !q.native {
+			t.lastEnquiry = r
 		}
 	}
-	cancel()
-	if enquiry {
-		t.retireEnquiry()
+	if err != nil && t.onWriteFailure != nil {
+		if _, skipped := errors.AsType[*completedRequestError](err); !skipped {
+			// Settle this write with its known byte count before closing all
+			// other waiters. User error and packet hooks may block or call Stop.
+			if q.native {
+				outcome := OutcomeWriteError
+				if n > 0 {
+					outcome = OutcomePartialWrite
+				}
+				settled = t.failNative(r, outcome, err)
+			}
+			t.onWriteFailure(err)
+			if q.native {
+				t.settings.Observability.failure(SessionID(t.owner), err)
+			}
+		}
 	}
-	// SMPP v3.4 §§3.2.1, 5.1.4: correlation is valid once this request
-	// begins transport, never merely because a producer reserved its sequence.
-	if !t.beginTransmission(request) {
-		return 0, &completedRequestError{ErrConnectionClosing}
+	if started {
+		t.observeWrite(p, n, err, q.queuedAt, start, at)
 	}
-	n, err = t.writeTransport(p)
 	if err != nil {
-		return n, err
+		var completed *completedRequestError
+		if !started && q.native && errors.As(err, &completed) {
+			return 0, nil
+		}
+		if t.stopping() && t.onWriteFailure == nil {
+			err = errors.Join(ErrConnectionClosing, err)
+		}
+		return
 	}
-	written = true
-	if enquiry {
-		t.lastEnquiry = request
-	}
-	writtenAt := time.Now()
-	t.rememberWritten(request, writtenAt)
-	ctx, cancel = context.WithTimeout(context.Background(), t.settings.StoreAccessTimeOut)
-	_, err = t.requestStore.MarkWritten(ctx, request, writtenAt)
-	cancel()
-	if err != nil {
-		// Bytes reached the peer. Report store failure without claiming a failed send.
-		t.rememberMetadataFailure(request)
-		t.lineage.orphaned.Store(true)
-		t.reportStoreError(err)
-		t.reclaimDeadRequests()
-		return n, nil
+	if stored {
+		ctx, cancel := context.WithTimeout(context.Background(), t.settings.StoreAccessTimeOut)
+		_, markErr := t.requestStore.MarkWritten(ctx, r, at)
+		cancel()
+		if markErr != nil {
+			t.rememberMetadataFailure(r)
+			t.lineage.orphaned.Store(true)
+			t.reportStoreError(markErr)
+			t.reclaimDeadRequests()
+		}
 	}
 	return n, nil
+}
+
+func (t *transmittable) observeWrite(p pdu.PDU, n int, err error, queued, start, end time.Time) {
+	m := t.settings.metrics
+	m.BytesWritten.Add(int64(n))
+	outcome := OutcomeCompleted
+	if err == nil {
+		m.PDUsWritten.Add(1)
+	} else {
+		m.TransportErrors.Add(1)
+		outcome = OutcomeWriteError
+		if n > 0 {
+			outcome = OutcomePartialWrite
+		}
+	}
+	h := p.GetHeader()
+	var wait time.Duration
+	if !queued.IsZero() {
+		wait = start.Sub(queued)
+	}
+	t.settings.Observability.packet(PDUEvent{SessionID: SessionID(t.owner), Direction: DirectionOutbound, CommandID: h.CommandID, Status: h.CommandStatus, Sequence: h.SequenceNumber, Bytes: n, QueueTime: wait, IOTime: end.Sub(start), Outcome: outcome, Err: err})
 }
 
 func (t *transmittable) retireEnquiry() {
@@ -571,12 +916,4 @@ func isAllowPDU(p pdu.PDU) bool {
 		return true
 	}
 	return false
-}
-
-func (t *transmittable) writeTransport(p pdu.PDU) (int, error) {
-	n, err := t.conn.writePDUWithTimeout(p, t.settings.WriteTimeout)
-	if err != nil && atomic.LoadInt32(&t.aliveState) != Alive {
-		err = errors.Join(ErrConnectionClosing, err)
-	}
-	return n, err
 }

@@ -28,7 +28,7 @@ func main() {
 	trans, err := gosmpp.NewSession(
 		gosmpp.TRXConnector(gosmpp.NonTLSDialer, auth),
 		gosmpp.Settings{
-			EnquireLink: time.Minute,
+			Keepalive: gosmpp.KeepaliveSettings{Interval: time.Minute},
 
 			ReadTimeout:  2 * time.Minute,
 			WriteTimeout: 5 * time.Second,
@@ -59,7 +59,7 @@ func main() {
 				EnableAutoRespond:     false,
 			},
 		},
-		5*time.Second,
+		gosmpp.WithRebindPolicy(gosmpp.RebindPolicy{InitialDelay: 5 * time.Second}),
 		gosmpp.WithRequestStore(store),
 	)
 	if err != nil {

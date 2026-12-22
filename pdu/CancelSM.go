@@ -16,9 +16,11 @@ type CancelSM struct {
 }
 
 // NewCancelSM returns CancelSM PDU.
-func NewCancelSM() PDU {
+func NewCancelSM() PDU { return newCancelSM(newBase()) }
+
+func newCancelSM(initial base) PDU {
 	c := &CancelSM{
-		base:        newBase(),
+		base:        initial,
 		ServiceType: data.DFLT_SRVTYPE,
 		MessageID:   data.DFLT_MSGID,
 		SourceAddr:  NewAddress(),

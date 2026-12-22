@@ -16,7 +16,7 @@ type QuerySMResp struct {
 // NewQuerySMResp returns new QuerySM PDU.
 func NewQuerySMResp() PDU {
 	c := &QuerySMResp{
-		base:         newBase(),
+		base:         newEmptyBase(),
 		FinalDate:    data.DFLT_DATE,
 		MessageState: data.DFLT_MSG_STATE,
 		ErrorCode:    data.DFLT_ERR,

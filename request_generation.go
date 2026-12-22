@@ -2,6 +2,7 @@ package gosmpp
 
 import (
 	"cmp"
+	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -44,7 +45,15 @@ func requestProcessPrefix(entropy io.Reader, now int64, pid uint64) uint64 {
 // small tombstones retained for late commits. Healthy pending work is separate.
 const maxUnresolvedRequests = 1024
 
+func (l *requestLineage) limit() int {
+	if l.maxUnresolved > 0 {
+		return l.maxUnresolved
+	}
+	return maxUnresolvedRequests
+}
+
 type requestLineage struct {
+	maxUnresolved  int
 	id             uint64
 	managed        bool
 	closed         atomic.Bool
@@ -80,12 +89,12 @@ func (l *requestLineage) rememberDiscarded(request Request) {
 		return
 	}
 	entry := requestTombstone{request.ID, request.GetSequenceNumber()}
-	if len(l.rejections) < maxUnresolvedRequests {
+	if len(l.rejections) < l.limit() {
 		l.rejections = append(l.rejections, entry)
 	} else {
 		delete(l.rejected, l.rejections[l.rejectNext].id)
 		l.rejections[l.rejectNext] = entry
-		l.rejectNext = (l.rejectNext + 1) % maxUnresolvedRequests
+		l.rejectNext = (l.rejectNext + 1) % l.limit()
 	}
 	l.rejected[entry.id] = entry.sequence
 }
@@ -106,6 +115,7 @@ func (l *requestLineage) discarded(request Request) bool {
 func (l *requestLineage) markLineageClosed() { l.closed.Store(true) }
 
 type ownedRequest struct {
+	transaction
 	Request
 	transmitting bool
 	uncertain    bool
@@ -113,6 +123,13 @@ type ownedRequest struct {
 }
 
 type requestOwnerState struct {
+	bySequence      map[int32]uint64
+	asyncPending    map[int32]asyncReservation
+	asyncOrder      list.List
+	metrics         *metrics
+	probe           int32
+	probeAt         time.Time
+	missed          int
 	mu              sync.Mutex
 	lineage         *requestLineage
 	store           RequestStore // Retained only while this owner's cleanup identities remain.
@@ -126,11 +143,18 @@ type requestOwnerState struct {
 
 func (t *transmittable) trackRequestOwner() {
 	t.ownerOnce.Do(func() {
-		limit := 0
+		limit := t.settings.MaxInFlightRequests
+		if limit == 0 {
+			limit = t.lineage.limit()
+		}
 		if t.settings.WindowedRequestTracking != nil {
 			limit = int(t.settings.MaxWindowSize)
 		}
-		t.ownerState = &requestOwnerState{lineage: t.lineage, store: t.requestStore, alive: true, requests: make(map[uint64]ownedRequest), permits: make(chan struct{}, limit), admitted: make(map[uint64]struct{})}
+		t.ownerState = &requestOwnerState{
+			metrics: t.settings.metrics, lineage: t.lineage, store: t.requestStore, alive: true,
+			bySequence: make(map[int32]uint64), requests: make(map[uint64]ownedRequest),
+			permits: make(chan struct{}, limit), admitted: make(map[uint64]struct{}),
+		}
 		liveRequestOwners.Store(t.owner, t.ownerState)
 	})
 }
@@ -146,32 +170,10 @@ func requestOwnerAlive(owner uint64) bool {
 }
 func (t *transmittable) rememberRequest(request Request) error {
 	t.trackRequestOwner()
-	t.lineage.mu.Lock()
-	if t.lineage.unresolved >= maxUnresolvedRequests {
-		t.lineage.mu.Unlock()
-		return ErrRequestCleanupFull
-	}
-	t.lineage.mu.Unlock()
 	s := t.ownerState
 	s.mu.Lock()
-	s.requests[request.ID] = ownedRequest{Request: request}
-	s.mu.Unlock()
-	return nil
-}
-
-func requestTransmitting(request Request) bool {
-	if request.Owner == 0 {
-		return true // Legacy entries were installed by a caller after writing.
-	}
-	value, ok := liveRequestOwners.Load(request.Owner)
-	if !ok {
-		return false
-	}
-	s := value.(*requestOwnerState)
-	s.mu.Lock()
 	defer s.mu.Unlock()
-	current, ok := s.requests[request.ID]
-	return ok && current.GetSequenceNumber() == request.GetSequenceNumber() && current.transmitting
+	return s.rememberLocked(request, nil, true)
 }
 
 func (t *transmittable) beginTransmission(request Request) bool {
@@ -179,28 +181,13 @@ func (t *transmittable) beginTransmission(request Request) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current, ok := s.requests[request.ID]
-	if !ok {
+	if !ok || current.completed || current.uncertain || atomic.LoadInt32(&t.aliveState) != Alive {
 		return false
 	}
+	current.phase = transmitting
 	current.transmitting = true
 	s.requests[request.ID] = current
 	return true
-}
-
-func localRequest(owner uint64, sequence int32) (Request, bool) {
-	value, ok := liveRequestOwners.Load(owner)
-	if !ok {
-		return Request{}, false
-	}
-	s := value.(*requestOwnerState)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, request := range s.requests {
-		if request.GetSequenceNumber() == sequence && request.transmitting {
-			return request.Request, true
-		}
-	}
-	return Request{}, false
 }
 
 // A response has settled local capacity even when its backend removal failed.
@@ -219,7 +206,7 @@ func abandonRequest(request Request) {
 	}
 	s.lineage.rememberDiscarded(current.Request)
 	s.lineage.mu.Lock()
-	full := !current.uncertain && s.lineage.unresolved >= maxUnresolvedRequests
+	full := !current.uncertain && s.lineage.unresolved >= s.lineage.limit()
 	if !current.uncertain && !full {
 		s.lineage.unresolved++
 		current.uncertain = true
@@ -235,7 +222,13 @@ func abandonRequest(request Request) {
 		return
 	}
 	defer s.mu.Unlock()
-	s.lineage.abandoned.Store(request.ID, current.Request)
+	if !current.completed && !s.requests[request.ID].uncertain {
+		s.metrics.RequestsOutstanding.Add(-1)
+	}
+	s.releaseSequence(request)
+	if _, loaded := s.lineage.abandoned.LoadOrStore(request.ID, current.Request); !loaded {
+		s.metrics.PendingRepairs.Add(1)
+	}
 	s.lineage.orphaned.Store(true)
 	s.releasePermit(request.ID)
 	if countsInWindow(current.Request) {
@@ -247,6 +240,7 @@ func abandonRequest(request Request) {
 	if _, pending := s.pendingMetadata[request.ID]; pending {
 		delete(s.pendingMetadata, request.ID)
 		s.lineage.repairs.Add(-1)
+		s.metrics.PendingRepairs.Add(-1)
 	}
 }
 func (t *transmittable) rememberWritten(request Request, at time.Time) {
@@ -257,6 +251,7 @@ func (t *transmittable) rememberWritten(request Request, at time.Time) {
 	if !ok || !current.transmitting || !current.WrittenAt.IsZero() {
 		return
 	}
+	current.phase = written
 	current.WrittenAt = at
 	s.requests[request.ID] = current
 	if countsInWindow(current.Request) {
@@ -301,8 +296,20 @@ func settleRequest(request Request, removed bool) bool {
 	if !ok || (!removed && current.transmitting) {
 		return false
 	}
+	// Never discard a queued or transmitting unclaimed native waiter; shutdown or
+	// completion owns it. Pre-enqueue rollback (phase < queuedForWrite) still settles
+	// so permits and sequences are never leaked on encode or reserve failures.
+	if current.waiter != nil && !current.completed && current.phase >= queuedForWrite {
+		return false
+	}
+	if !current.completed && !current.uncertain {
+		s.metrics.RequestsOutstanding.Add(-1)
+	}
+	s.releaseSequence(current.Request)
 	delete(s.requests, request.ID)
-	s.lineage.abandoned.Delete(request.ID)
+	if _, loaded := s.lineage.abandoned.LoadAndDelete(request.ID); loaded {
+		s.metrics.PendingRepairs.Add(-1)
+	}
 	if current.uncertain {
 		s.lineage.mu.Lock()
 		s.lineage.unresolved--
@@ -312,6 +319,7 @@ func settleRequest(request Request, removed bool) bool {
 	if _, pending := s.pendingMetadata[request.ID]; pending {
 		delete(s.pendingMetadata, request.ID)
 		s.lineage.repairs.Add(-1)
+		s.metrics.PendingRepairs.Add(-1)
 	}
 	if countsInWindow(current.Request) {
 		s.written--
@@ -347,21 +355,21 @@ func claimCloseRequest(request Request) bool {
 	if !ok || !current.transmitting || current.completed {
 		return false
 	}
-	current.completed = true
-	current.transmitting = false
-	s.releasePermit(request.ID)
-	if countsInWindow(current.Request) {
-		s.written--
-	}
-	current.WrittenAt = time.Time{}
-	s.requests[request.ID] = current
+	s.claimLocked(current)
+	s.retainCloseLocked(current.Request)
+	return true
+}
+
+func (s *requestOwnerState) retainCloseLocked(request Request) {
 	if _, pending := s.pendingMetadata[request.ID]; pending {
 		delete(s.pendingMetadata, request.ID)
 		s.lineage.repairs.Add(-1)
+		s.metrics.PendingRepairs.Add(-1)
 	}
-	s.lineage.abandoned.Store(request.ID, current.Request)
+	if _, loaded := s.lineage.abandoned.LoadOrStore(request.ID, request); !loaded {
+		s.metrics.PendingRepairs.Add(1)
+	}
 	s.lineage.orphaned.Store(true)
-	return true
 }
 
 func (t *transmittable) localRequests() []Request {
@@ -387,6 +395,8 @@ func (t *transmittable) retireRequestOwner() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.alive = false
+	s.asyncPending = nil
+	s.asyncOrder.Init()
 	if len(s.requests) == 0 {
 		liveRequestOwners.Delete(t.owner)
 	} else {
@@ -413,6 +423,8 @@ func (t *transmittable) foreignClosed(request Request) bool {
 		request.Lineage == s.lineage.id && known.GetSequenceNumber() == request.GetSequenceNumber()
 }
 func (t *transmittable) reportStoreError(err error) {
+	t.settings.metrics.StoreErrors.Add(1)
+	t.settings.Observability.failure(SessionID(t.owner), err)
 	if t.settings.OnReceivingError != nil {
 		invokeCallback(&t.callbacks, func() { t.settings.OnReceivingError(err) })
 	}
@@ -429,11 +441,11 @@ func (t *transmittable) listRequests() []Request {
 
 func (t *transmittable) requestSnapshot() ([]Request, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), t.settings.StoreAccessTimeOut)
-	requests := t.requestStore.List(ctx)
-	if ctx.Err() != nil {
+	requests, err := t.requestStore.List(ctx)
+	if ctx.Err() != nil || err != nil {
 		t.lineage.orphaned.Store(true)
 	}
-	complete := ctx.Err() == nil
+	complete := ctx.Err() == nil && err == nil
 	cancel()
 	return requests, complete
 }
@@ -596,8 +608,11 @@ func (t *transmittable) reclaimDeadRequests() {
 				failures = append(failures, t.resolveUncertainSnapshot(ctx, t.lineage, own, &gets, min(maxCleanupGets, gets+allowance))...)
 			case 1:
 				opCtx, opCancel := context.WithTimeout(ctx, t.settings.StoreAccessTimeOut)
-				requests := t.requestStore.List(opCtx)
-				if err := opCtx.Err(); err != nil {
+				requests, err := t.requestStore.List(opCtx)
+				if err == nil {
+					err = opCtx.Err()
+				}
+				if err != nil {
 					failures = append(failures, err)
 					t.lineage.orphaned.Store(true)
 				}
@@ -714,8 +729,10 @@ func (t *transmittable) resolveUncertainSnapshot(ctx context.Context, lineage *r
 		lineage.mu.Unlock()
 		*gets++
 		opCtx, cancel := context.WithTimeout(ctx, t.settings.StoreAccessTimeOut)
-		current, exists := t.requestStore.Get(opCtx, request.GetSequenceNumber())
-		err := opCtx.Err()
+		current, exists, err := t.requestStore.Get(opCtx, request.Key())
+		if err == nil {
+			err = opCtx.Err()
+		}
 		cancel()
 		if err != nil {
 			failures = append(failures, err)
@@ -751,6 +768,7 @@ func (t *transmittable) rememberMetadataFailure(request Request) {
 	if _, pending := s.pendingMetadata[request.ID]; !pending {
 		s.pendingMetadata[request.ID] = struct{}{}
 		s.lineage.repairs.Add(1)
+		s.metrics.PendingRepairs.Add(1)
 	}
 }
 func requestMetadataWritten(request Request) {
@@ -764,29 +782,17 @@ func requestMetadataWritten(request Request) {
 	if _, pending := s.pendingMetadata[request.ID]; pending {
 		delete(s.pendingMetadata, request.ID)
 		s.lineage.repairs.Add(-1)
+		s.metrics.PendingRepairs.Add(-1)
 	}
 }
 
 // Permits bound admitted application work, including queued PDUs, independently
 // of the written-only count exposed by the request store.
-func (t *transmittable) acquireRequestPermit(ctx context.Context, request Request, callerID *uint64) (bool, error) {
-	s := t.ownerState
-	select {
-	case s.permits <- struct{}{}:
-	default:
-		release, allowed := t.beginSubmitWait(callerID, true)
-		if !allowed {
-			return false, ErrSubmitQueueFull
-		}
-		defer release()
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-t.stopped:
-			return false, ErrConnectionClosing
-		case s.permits <- struct{}{}:
-		}
+func (t *transmittable) acquireRequestPermit(ctx context.Context, request Request, callerID *uint64, try bool) (bool, error) {
+	if err := t.takePermit(ctx, request.GetSequenceNumber(), callerID, try); err != nil {
+		return false, err
 	}
+	s := t.ownerState
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.requests[request.ID]; !exists {
@@ -795,6 +801,33 @@ func (t *transmittable) acquireRequestPermit(ctx context.Context, request Reques
 	}
 	s.admitted[request.ID] = struct{}{}
 	return true, nil
+}
+
+// Native requests acquire capacity before allocating a sequence or ledger row.
+func (t *transmittable) takePermit(ctx context.Context, seq int32, callerID *uint64, try bool) error {
+	s := t.ownerState
+	select {
+	case s.permits <- struct{}{}:
+	default:
+		t.settings.metrics.WindowFull.Add(1)
+		t.pressure(seq, ErrWindowsFull)
+		if try {
+			return ErrWindowsFull
+		}
+		release, allowed := t.beginSubmitWait(callerID, true)
+		if !allowed {
+			return ErrSubmitQueueFull
+		}
+		defer release()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.stopped:
+			return ErrConnectionClosing
+		case s.permits <- struct{}{}:
+		}
+	}
+	return nil
 }
 func (s *requestOwnerState) releasePermit(id uint64) {
 	if _, held := s.admitted[id]; held {

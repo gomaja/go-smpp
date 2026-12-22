@@ -15,9 +15,11 @@ type EnquireLink struct {
 }
 
 // NewEnquireLink returns new EnquireLink PDU.
-func NewEnquireLink() PDU {
+func NewEnquireLink() PDU { return newEnquireLink(newBase()) }
+
+func newEnquireLink(initial base) PDU {
 	c := &EnquireLink{
-		base: newBase(),
+		base: initial,
 	}
 	c.CommandID = data.ENQUIRE_LINK
 	return c

@@ -12,6 +12,7 @@ func TestState_String(t *testing.T) {
 		s    State
 		want string
 	}{
+		{"unknown", State(255), "State(255)"},
 		{
 			name: "ExplicitClosing",
 			s:    ExplicitClosing,

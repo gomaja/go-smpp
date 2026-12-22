@@ -19,11 +19,11 @@ type windowForeignUncertainStore struct {
 	gets        atomic.Int32
 }
 
-func (s *windowForeignUncertainStore) Set(ctx context.Context, request Request) error {
+func (s *windowForeignUncertainStore) Reserve(ctx context.Context, request Request) error {
 	if s.unavailable.Load() {
 		return errWindowForeignUncertainStore
 	}
-	return s.DefaultStore.Set(ctx, request)
+	return s.DefaultStore.Reserve(ctx, request)
 }
 
 func (s *windowForeignUncertainStore) Delete(ctx context.Context, request Request) (bool, error) {
@@ -33,11 +33,11 @@ func (s *windowForeignUncertainStore) Delete(ctx context.Context, request Reques
 	return s.DefaultStore.Delete(ctx, request)
 }
 
-func (s *windowForeignUncertainStore) Get(ctx context.Context, sequence int32) (Request, bool) {
+func (s *windowForeignUncertainStore) Get(ctx context.Context, sequence RequestKey) (Request, bool, error) {
 	s.gets.Add(1)
 	if s.getTimeout.Load() {
 		<-ctx.Done()
-		return Request{}, false
+		return Request{}, false, ctx.Err()
 	}
 	return s.DefaultStore.Get(ctx, sequence)
 }
@@ -46,7 +46,7 @@ func windowForeignUncertainSession(t *testing.T, store RequestStore, settings Se
 	t.Helper()
 	conn, cleanup := newPipePair()
 	t.Cleanup(cleanup)
-	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, 0, WithRequestStore(store))
+	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,8 +238,8 @@ func TestWindowCleanupFullTriggersRecoveryAfterStoreRestored(t *testing.T) {
 
 type windowCommittedUncertainStore struct{ *windowForeignUncertainStore }
 
-func (s windowCommittedUncertainStore) Set(ctx context.Context, request Request) error {
-	if err := s.DefaultStore.Set(ctx, request); err != nil {
+func (s windowCommittedUncertainStore) Reserve(ctx context.Context, request Request) error {
+	if err := s.DefaultStore.Reserve(ctx, request); err != nil {
 		return err
 	}
 	if s.unavailable.Load() {
@@ -262,7 +262,7 @@ func TestWindowUncertainCommittedAdmissionAllowsDuplicateRetryAfterRecovery(t *t
 	if err := session.Transceiver().Submit(request); !errors.Is(err, errWindowForeignUncertainStore) {
 		t.Fatalf("ambiguous reservation = %v", err)
 	}
-	original, exists := backend.DefaultStore.Get(context.Background(), request.GetSequenceNumber())
+	original, exists, _ := backend.DefaultStore.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: request.GetSequenceNumber()})
 	if !exists {
 		t.Fatal("ambiguous Set did not commit its reservation")
 	}
@@ -283,7 +283,7 @@ func TestWindowUncertainCommittedAdmissionAllowsDuplicateRetryAfterRecovery(t *t
 			t.Fatalf("healthy duplicate retry remained blocked after recovery: %v", err)
 		}
 	}
-	current, exists := backend.DefaultStore.Get(context.Background(), request.GetSequenceNumber())
+	current, exists, _ := backend.DefaultStore.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: request.GetSequenceNumber()})
 	if !exists || current.ID == original.ID {
 		t.Fatal("healthy retry did not replace the silently cleaned uncertain identity")
 	}
@@ -356,7 +356,7 @@ func windowForeignUncertainRebindingSession(t *testing.T, store RequestStore, se
 			return first, nil
 		}
 		return next, nil
-	}}, settings, 0, WithRequestStore(store))
+	}}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,7 +456,7 @@ func TestWindowForeignUncertainCommittedRecoveryClearsRetiredLineage(t *testing.
 	windowForeignUncertainRecover(second.bound().out)
 	requests, abandoned := windowForeignUncertainCount(out)
 	_, retained := liveRequestOwners.Load(out.owner)
-	rows := len(backend.DefaultStore.List(context.Background()))
+	rows := len(testStoreRows(t, backend.DefaultStore))
 	if rows != 0 || requests != 0 || abandoned != 0 || retained || out.lineage.orphaned.Load() {
 		t.Fatalf("closed foreign committed uncertainty: rows=%d requests=%d abandoned=%d owner=%t hint=%t", rows, requests, abandoned, retained, out.lineage.orphaned.Load())
 	}
@@ -501,7 +501,7 @@ func TestWindowForeignUncertainCleanupPreservesRemainingIdentity(t *testing.T) {
 	second := windowForeignUncertainSession(t, store, settings)
 	windowForeignUncertainRecover(second.bound().out)
 	requests, abandoned := windowForeignUncertainCount(out)
-	if rows := len(backend.DefaultStore.List(context.Background())); rows != 1 || requests != 1 || abandoned != 1 || !out.lineage.orphaned.Load() {
+	if rows := len(testStoreRows(t, backend.DefaultStore)); rows != 1 || requests != 1 || abandoned != 1 || !out.lineage.orphaned.Load() {
 		t.Fatalf("partial recovery lost the remaining cleanup identity: rows=%d requests=%d abandoned=%d hint=%t", rows, requests, abandoned, out.lineage.orphaned.Load())
 	}
 	store.partial.Store(false)
@@ -535,7 +535,7 @@ func TestWindowForeignUncertainLiveLineageKeepsExpiryArbiter(t *testing.T) {
 	// wins, so cleanup of a rejected submission cannot also invoke expiry.
 	first.bound().expireRequests()
 	requests, abandoned := windowForeignUncertainCount(out)
-	if rows := len(backend.DefaultStore.List(context.Background())); rows != 0 || requests != 0 || abandoned != 0 || callbacks.Load() != 0 {
+	if rows := len(testStoreRows(t, backend.DefaultStore)); rows != 0 || requests != 0 || abandoned != 0 || callbacks.Load() != 0 {
 		t.Fatalf("active-lineage cleanup lost its expiry arbiter: rows=%d requests=%d abandoned=%d callbacks=%d", rows, requests, abandoned, callbacks.Load())
 	}
 }

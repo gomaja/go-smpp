@@ -129,7 +129,7 @@ func TestNewSessionContextAlreadyDone(t *testing.T) {
 							return nil, errors.New("unexpected Connect")
 						}}
 					}
-					s, err := NewSessionContext(ctx, c, Settings{ReadTimeout: time.Hour}, 0)
+					s, err := NewSessionContext(ctx, c, Settings{ReadTimeout: time.Hour})
 					if s != nil || err != ctx.Err() || called {
 						t.Fatalf("NewSessionContext = (%v, %v), called = %v; want nil, %v, false", s, err, called, ctx.Err())
 					}
@@ -178,7 +178,7 @@ func TestNewSessionContextSuccessThenCancel(t *testing.T) {
 				<-releaseClose
 			}
 		},
-	}, time.Millisecond)
+	}, WithRebindPolicy(RebindPolicy{InitialDelay: time.Millisecond}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,13 +287,13 @@ func TestNewSessionContextValidationFirst(t *testing.T) {
 		settings Settings
 		want     string
 	}{
-		{name: "read timeout", want: "invalid settings: ReadTimeout must greater than max(0, EnquireLink)"},
+		{name: "read timeout", settings: Settings{ReadTimeout: -1}, want: "negative session timeout"},
 		{name: "window", settings: Settings{ReadTimeout: time.Hour, WindowedRequestTracking: &WindowedRequestTracking{}}, want: ErrWindowSizeEqualZero.Error()},
 		{name: "store timeout", settings: Settings{ReadTimeout: time.Hour, WindowedRequestTracking: &WindowedRequestTracking{MaxWindowSize: 1}}, want: ErrStoreAccessTimeOutEqualZero.Error()},
 		{name: "expiry", settings: Settings{ReadTimeout: time.Hour, WindowedRequestTracking: &WindowedRequestTracking{MaxWindowSize: 1, StoreAccessTimeOut: time.Second, PduExpireTimeOut: time.Second}}, want: ErrExpireCheckTimerNotSet.Error()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, err := NewSessionContext(canceled, nil, tc.settings, 0)
+			s, err := NewSessionContext(canceled, nil, tc.settings)
 			if s != nil || err == nil || err.Error() != tc.want {
 				t.Fatalf("NewSessionContext = (%v, %v), want nil session and %q", s, err, tc.want)
 			}
@@ -311,7 +311,7 @@ func TestNewSessionContextNilContext(t *testing.T) {
 				}
 			}()
 			var ctx context.Context
-			_, _ = NewSessionContext(ctx, nil, settings, 0)
+			_, _ = NewSessionContext(ctx, nil, settings)
 		}()
 	}
 }
@@ -327,7 +327,7 @@ func sessionContextStart(t *testing.T, ctx context.Context, c Connector, setting
 	var result sessionContextResult
 	go func() {
 		defer close(returned)
-		result.session, result.err = NewSessionContext(ctx, c, settings, interval)
+		result.session, result.err = NewSessionContext(ctx, c, settings, WithRebindPolicy(RebindPolicy{InitialDelay: interval}))
 		results <- result
 	}()
 	t.Cleanup(func() {
@@ -410,8 +410,8 @@ func TestNewSessionInitialConnectDispatch(t *testing.T) {
 		create func() (*Session, error)
 		want   error
 	}{
-		{name: "NewSession", create: func() (*Session, error) { return NewSession(c, settings, 0) }, want: connectErr},
-		{name: "NewSessionContext", create: func() (*Session, error) { return NewSessionContext(context.Background(), c, settings, 0) }, want: contextErr},
+		{name: "NewSession", create: func() (*Session, error) { return NewSession(c, settings) }, want: connectErr},
+		{name: "NewSessionContext", create: func() (*Session, error) { return NewSessionContext(context.Background(), c, settings) }, want: contextErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, err := tc.create()
@@ -423,8 +423,8 @@ func TestNewSessionInitialConnectDispatch(t *testing.T) {
 }
 
 func TestNewSessionNilConnectorInvalidSettings(t *testing.T) {
-	s, err := NewSession(nil, Settings{}, 0)
-	if s != nil || err == nil || err.Error() != "invalid settings: ReadTimeout must greater than max(0, EnquireLink)" {
+	s, err := NewSession(nil, Settings{})
+	if s != nil || err == nil || err.Error() != "invalid connector, context or store" {
 		t.Fatalf("NewSession = (%v, %v), want nil session and settings error", s, err)
 	}
 }

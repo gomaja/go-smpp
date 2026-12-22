@@ -28,12 +28,12 @@ type completionRound6Store struct {
 	failDelete    atomic.Bool
 }
 
-func (s *completionRound6Store) Get(ctx context.Context, sequence int32) (Request, bool) {
+func (s *completionRound6Store) Get(ctx context.Context, sequence RequestKey) (Request, bool, error) {
 	if s.failGet.CompareAndSwap(true, false) {
 		<-ctx.Done()
-		return Request{}, false
+		return Request{}, false, ctx.Err()
 	}
-	request, ok := s.DefaultStore.Get(ctx, sequence)
+	request, ok, _ := s.DefaultStore.Get(ctx, sequence)
 	if ok && request.ID != 0 && s.gateGetID.CompareAndSwap(request.ID, 0) {
 		close(s.getEntered)
 		<-s.getRelease
@@ -41,7 +41,7 @@ func (s *completionRound6Store) Get(ctx context.Context, sequence int32) (Reques
 	if ok && s.deadlineGet.CompareAndSwap(true, false) {
 		<-ctx.Done()
 	}
-	return request, ok
+	return request, ok, nil
 }
 
 func (s *completionRound6Store) Delete(ctx context.Context, request Request) (bool, error) {
@@ -56,8 +56,8 @@ func (s *completionRound6Store) Delete(ctx context.Context, request Request) (bo
 	return removed, err
 }
 
-func (s *completionRound6Store) List(ctx context.Context) []Request {
-	rows := s.DefaultStore.List(ctx)
+func (s *completionRound6Store) List(ctx context.Context) ([]Request, error) {
+	rows, _ := s.DefaultStore.List(ctx)
 	if s.gateList.CompareAndSwap(true, false) {
 		close(s.listEntered)
 		<-s.listRelease
@@ -69,7 +69,7 @@ func (s *completionRound6Store) List(ctx context.Context) []Request {
 			rows[i].WrittenAt = time.Now().Add(-time.Hour)
 		}
 	}
-	return rows
+	return rows, ctx.Err()
 }
 
 type completionRound6Harness struct {
@@ -113,7 +113,7 @@ func newCompletionRound6Harness(t *testing.T) *completionRound6Harness {
 		h.unexpected <- p
 	}
 	var err error
-	h.session, err = NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, 0, WithRequestStore(h.store))
+	h.session, err = NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, WithRequestStore(h.store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,10 +124,10 @@ func newCompletionRound6Harness(t *testing.T) *completionRound6Harness {
 	}
 	h.frame = windowResponseFrame(t, frames)
 	windowResponseAwait(t, func() bool {
-		row, ok := h.store.DefaultStore.Get(context.Background(), h.request.GetSequenceNumber())
+		row, ok, _ := h.store.DefaultStore.Get(context.Background(), RequestKey{Owner: h.session.bound().out.owner, Sequence: h.request.GetSequenceNumber()})
 		return ok && !row.WrittenAt.IsZero() && h.session.bound().out.writtenCount() == 1
 	})
-	h.reservation, _ = h.store.DefaultStore.Get(context.Background(), h.request.GetSequenceNumber())
+	h.reservation, _, _ = h.store.DefaultStore.Get(context.Background(), RequestKey{Owner: h.session.bound().out.owner, Sequence: h.request.GetSequenceNumber()})
 	out := h.session.bound().out
 	out.reclaimMu.Lock()
 	out.nextReclaim = time.Now().Add(time.Hour)
@@ -252,7 +252,7 @@ func TestWindowCompletionRound6DeleteFailureReleasesWithoutDuplicate(t *testing.
 	h.store.failDelete.Store(true)
 	h.response(t)
 	h.receiveBarrier(t)
-	h.assertCompletions(t, 0, 0)
+	h.assertCompletions(t, 1, 0)
 	select {
 	case err := <-h.receivingErrors:
 		if !errors.Is(err, errWindowResponseDelete) {
@@ -266,10 +266,10 @@ func TestWindowCompletionRound6DeleteFailureReleasesWithoutDuplicate(t *testing.
 	h.response(t)
 	h.receiveBarrier(t)
 	_ = h.session.Close()
-	h.assertCompletions(t, 0, 0)
+	h.assertCompletions(t, 1, 0)
 }
 
-func TestWindowCompletionRound6StaleGetDoesNotStealExpiry(t *testing.T) {
+func TestWindowCompletionRound6ResponseClaimPrecedesStaleGet(t *testing.T) {
 	h := newCompletionRound6Harness(t)
 	var getRelease sync.Once
 	releaseGet := func() { getRelease.Do(func() { close(h.store.getRelease) }) }
@@ -282,18 +282,17 @@ func TestWindowCompletionRound6StaleGetDoesNotStealExpiry(t *testing.T) {
 	go func() { defer close(expiryDone); h.session.bound().expireRequests() }()
 	t.Cleanup(func() { releaseGet(); h.releaseDelete(); lifecycleWait(t, expiryDone) })
 	lifecycleWait(t, h.store.deleteEntered)
-	// The response has a stale row. Its conditional Delete must lose without
-	// consuming the expiry operation's still-pending local completion.
+	// The response owns the local claim even if expiry deletes the backend row.
 	releaseGet()
 	h.receiveBarrier(t)
 	h.releaseDelete()
 	lifecycleWait(t, expiryDone)
-	h.assertCompletions(t, 0, 1)
+	h.assertCompletions(t, 1, 0)
 	_ = h.session.Close()
-	h.assertCompletions(t, 0, 1)
+	h.assertCompletions(t, 1, 0)
 }
 
-func TestWindowCompletionRound6StaleGetAfterExpiryClaim(t *testing.T) {
+func TestWindowCompletionRound6ExpiryCannotStealResponseDuringGet(t *testing.T) {
 	h := newCompletionRound6Harness(t)
 	var getRelease sync.Once
 	releaseGet := func() { getRelease.Do(func() { close(h.store.getRelease) }) }
@@ -304,9 +303,9 @@ func TestWindowCompletionRound6StaleGetAfterExpiryClaim(t *testing.T) {
 	h.session.bound().expireRequests()
 	releaseGet()
 	h.receiveBarrier(t)
-	h.assertCompletions(t, 0, 1)
+	h.assertCompletions(t, 1, 0)
 	_ = h.session.Close()
-	h.assertCompletions(t, 0, 1)
+	h.assertCompletions(t, 1, 0)
 }
 
 func TestWindowCompletionRound6StaleExpiryDoesNotStealResponse(t *testing.T) {
@@ -347,7 +346,7 @@ func TestWindowCompletionRound6ConcurrentResponsesShareLocalClaim(t *testing.T) 
 	h.assertCompletions(t, 1, 0)
 }
 
-func TestWindowCompletionRound6ResponseTimeoutAbandonsBeforeExpiryClaim(t *testing.T) {
+func TestWindowCompletionRound6ResponseSurvivesGetTimeoutBeforeExpiryClaim(t *testing.T) {
 	h := newCompletionRound6Harness(t)
 	h.store.gateID.Store(h.reservation.ID)
 	expiryDone := make(chan struct{})
@@ -367,7 +366,7 @@ func TestWindowCompletionRound6ResponseTimeoutAbandonsBeforeExpiryClaim(t *testi
 	default:
 		t.Fatal("Get timeout was not reported")
 	}
-	h.assertCompletions(t, 0, 0)
+	h.assertCompletions(t, 1, 0)
 	_ = h.session.Close()
-	h.assertCompletions(t, 0, 0)
+	h.assertCompletions(t, 1, 0)
 }

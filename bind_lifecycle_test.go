@@ -172,7 +172,16 @@ func TestBindLifecyclePreservesFailureStatus(t *testing.T) {
 				failure.SetCommandStatus(data.ESME_RBINDFAIL)
 				return failure
 			})
+			if result.conn != nil {
+				t.Fatal("failed bind returned a connection")
+			}
 			var bindError BindError
+			if response.name == "other failed response" {
+				if !errors.Is(result.err, ErrUnexpectedResponse) || errors.As(result.err, &bindError) {
+					t.Fatalf("unrelated response: %v", result.err)
+				}
+				return
+			}
 			if !errors.As(result.err, &bindError) || bindError.CommandStatus != data.ESME_RBINDFAIL {
 				t.Errorf("bind error = %v, want BindError with ESME_RBINDFAIL", result.err)
 			}

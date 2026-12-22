@@ -6,9 +6,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
-	"log"
 	"sync"
 	"time"
+
+	"github.com/gomaja/go-smpp/data"
 
 	gosmpp "github.com/gomaja/go-smpp"
 	"github.com/gomaja/go-smpp/pdu"
@@ -18,7 +19,7 @@ import (
 // There is no eviction. A sequence remains reserved even if its record is corrupt.
 type CustomStore struct {
 	mu           sync.RWMutex
-	reservations map[int32][]byte
+	reservations map[gosmpp.RequestKey][]byte
 	written      map[uint64]int
 	totalWritten int
 }
@@ -26,10 +27,15 @@ type CustomStore struct {
 var _ gosmpp.RequestStore = (*CustomStore)(nil)
 
 func NewCustomStore() *CustomStore {
-	return &CustomStore{reservations: make(map[int32][]byte), written: make(map[uint64]int)}
+	return &CustomStore{reservations: make(map[gosmpp.RequestKey][]byte), written: make(map[uint64]int)}
 }
 
-func (s *CustomStore) Set(ctx context.Context, request gosmpp.Request) error {
+func (s *CustomStore) Reserve(ctx context.Context, request gosmpp.Request) error {
+	return s.ReserveEncoded(ctx, request, "")
+}
+
+// ReserveEncoded stores the frame supplied by the transport, if available.
+func (s *CustomStore) ReserveEncoded(ctx context.Context, request gosmpp.Request, encoded string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -38,11 +44,11 @@ func (s *CustomStore) Set(ctx context.Context, request gosmpp.Request) error {
 	if request.PDU == nil {
 		return errors.New("missing request PDU")
 	}
-	key := request.GetSequenceNumber()
+	key := request.Key()
 	if _, exists := s.reservations[key]; exists {
 		return gosmpp.ErrSequenceInUse
 	}
-	record, err := serialize(request)
+	record, err := serialize(request, encoded)
 	if err != nil {
 		return err
 	}
@@ -59,7 +65,7 @@ func (s *CustomStore) match(request gosmpp.Request) (gosmpp.Request, bool, error
 	if request.PDU == nil {
 		return gosmpp.Request{}, false, errors.New("missing request PDU")
 	}
-	key := request.GetSequenceNumber()
+	key := request.Key()
 	record, ok := s.reservations[key]
 	if !ok {
 		return gosmpp.Request{}, false, nil
@@ -87,7 +93,7 @@ func (s *CustomStore) MarkWritten(ctx context.Context, request gosmpp.Request, s
 	// Update only the timestamp and checksum under the write lock. Preserve
 	// the exact original frame even when parsing normalizes a wire value.
 	current.WrittenAt = sentAt
-	record := s.reservations[current.GetSequenceNumber()]
+	record := s.reservations[current.Key()]
 	putTimestamp(record[writtenOffset:], sentAt)
 	binary.BigEndian.PutUint32(record[len(record)-4:], crc32.ChecksumIEEE(record[:len(record)-4]))
 	s.countWritten(current, 1)
@@ -104,48 +110,40 @@ func (s *CustomStore) Delete(ctx context.Context, request gosmpp.Request) (bool,
 	if !ok || err != nil {
 		return false, err
 	}
-	delete(s.reservations, current.GetSequenceNumber())
+	delete(s.reservations, current.Key())
 	s.countWritten(current, -1)
 	return true, nil
 }
 
-// Get and List have no error result. Report corrupt records and leave them
-// reserved for inspection. Never return a partially decoded request.
-func readRecord(key int32, record []byte) (gosmpp.Request, bool) {
-	request, err := deserialize(key, record)
-	if err != nil {
-		log.Printf("cannot read reservation %d: %v", key, err)
-		return gosmpp.Request{}, false
-	}
-	return request, true
-}
-
-func (s *CustomStore) Get(ctx context.Context, key int32) (gosmpp.Request, bool) {
+func (s *CustomStore) Get(ctx context.Context, key gosmpp.RequestKey) (gosmpp.Request, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	record, ok := s.reservations[key]
-	if ctx.Err() != nil || !ok {
-		return gosmpp.Request{}, false
+	if !ok || ctx.Err() != nil {
+		return gosmpp.Request{}, false, ctx.Err()
 	}
-	return readRecord(key, record)
+	request, err := deserialize(key, record)
+	return request, err == nil, err
 }
 
-func (s *CustomStore) List(ctx context.Context) []gosmpp.Request {
+func (s *CustomStore) List(ctx context.Context) ([]gosmpp.Request, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if ctx.Err() != nil {
-		return nil
+		return nil, ctx.Err()
 	}
 	requests := make([]gosmpp.Request, 0, len(s.reservations))
 	for key, record := range s.reservations {
 		if ctx.Err() != nil {
-			return nil
+			return nil, ctx.Err()
 		}
-		if request, ok := readRecord(key, record); ok {
-			requests = append(requests, request)
+		request, err := deserialize(key, record)
+		if err != nil {
+			return nil, err
 		}
+		requests = append(requests, request)
 	}
-	return requests
+	return requests, nil
 }
 
 func (s *CustomStore) Clear(ctx context.Context) error {
@@ -193,11 +191,11 @@ func (s *CustomStore) WrittenLength(ctx context.Context, excludeOwner uint64) (i
 	return count, nil
 }
 
-// Big endian: Owner, ID, Lineage (uint64), TimeSent and WrittenAt
+// Big endian: Owner, ID, Lineage (uint64), Expected (uint32), TimeSent and WrittenAt
 // (int64 Unix seconds + uint32 nanoseconds), one SMPP frame, then CRC-32.
 // Seconds and nanoseconds preserve both the zero time and the Unix epoch.
 const (
-	sentOffset    = 3 * 8
+	sentOffset    = 3*8 + 4
 	writtenOffset = sentOffset + 12
 	metadataSize  = writtenOffset + 12
 )
@@ -211,23 +209,27 @@ func timestamp(b []byte) time.Time {
 	return time.Unix(int64(binary.BigEndian.Uint64(b)), int64(binary.BigEndian.Uint32(b[8:]))).UTC()
 }
 
-func serialize(request gosmpp.Request) ([]byte, error) {
-	buf := pdu.NewBuffer(nil)
-	request.Marshal(buf)
-	if err := buf.Err(); err != nil {
-		return nil, pdu.NewEncodeError(request.PDU, err)
+func serialize(request gosmpp.Request, encoded string) ([]byte, error) {
+	if encoded == "" {
+		buf := pdu.NewBuffer(nil)
+		request.Marshal(buf)
+		if err := buf.Err(); err != nil {
+			return nil, pdu.NewEncodeError(request.PDU, err)
+		}
+		encoded = buf.String()
 	}
-	b := make([]byte, metadataSize, metadataSize+buf.Len()+4)
+	b := make([]byte, metadataSize, metadataSize+len(encoded)+4)
 	binary.BigEndian.PutUint64(b, request.Owner)
 	binary.BigEndian.PutUint64(b[8:], request.ID)
 	binary.BigEndian.PutUint64(b[16:], request.Lineage)
+	binary.BigEndian.PutUint32(b[24:], uint32(request.Expected))
 	putTimestamp(b[sentOffset:], request.TimeSent)
 	putTimestamp(b[writtenOffset:], request.WrittenAt)
-	b = append(b, buf.Bytes()...)
+	b = append(b, encoded...)
 	return binary.BigEndian.AppendUint32(b, crc32.ChecksumIEEE(b)), nil
 }
 
-func deserialize(key int32, b []byte) (gosmpp.Request, error) {
+func deserialize(key gosmpp.RequestKey, b []byte) (gosmpp.Request, error) {
 	if len(b) < metadataSize+4 || crc32.ChecksumIEEE(b[:len(b)-4]) != binary.BigEndian.Uint32(b[len(b)-4:]) {
 		return gosmpp.Request{}, errors.New("corrupt request envelope")
 	}
@@ -236,11 +238,12 @@ func deserialize(key int32, b []byte) (gosmpp.Request, error) {
 	if err != nil {
 		return gosmpp.Request{}, err
 	}
-	if frame.Len() != 0 || pd.GetSequenceNumber() != key {
+	if frame.Len() != 0 || pd.GetSequenceNumber() != key.Sequence || binary.BigEndian.Uint64(b) != key.Owner {
 		return gosmpp.Request{}, errors.New("unexpected request frame")
 	}
 	return gosmpp.Request{
 		PDU:       pd,
+		Expected:  data.CommandIDType(binary.BigEndian.Uint32(b[24:])),
 		Owner:     binary.BigEndian.Uint64(b),
 		ID:        binary.BigEndian.Uint64(b[8:]),
 		Lineage:   binary.BigEndian.Uint64(b[16:]),

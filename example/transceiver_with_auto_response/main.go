@@ -23,14 +23,14 @@ func main() {
 			SMSC: "127.0.0.1:2775", SystemID: "esme", Password: gosmpp.NewSecret("secret"),
 		}),
 		gosmpp.Settings{
-			EnquireLink: time.Minute, ReadTimeout: 2 * time.Minute,
+			Keepalive: gosmpp.KeepaliveSettings{Interval: time.Minute}, ReadTimeout: 2 * time.Minute,
 			WriteTimeout:     5 * time.Second,
 			OnSubmitError:    func(_ pdu.PDU, err error) { log.Print(err) },
 			OnReceivingError: func(err error) { log.Print(err) },
 			OnRebindingError: func(err error) { log.Print(err) },
 			OnPDU:            handlePDU(),
 			OnClosed:         func(state gosmpp.State) { log.Print(state.String()) },
-		}, 5*time.Second)
+		}, gosmpp.WithRebindPolicy(gosmpp.RebindPolicy{InitialDelay: 5 * time.Second}))
 	if err != nil {
 		log.Print(err)
 		return

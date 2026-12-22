@@ -16,7 +16,7 @@ type DeliverSMResp struct {
 // NewDeliverSMResp returns new DeliverSMResp.
 func NewDeliverSMResp() PDU {
 	c := &DeliverSMResp{
-		base:      newBase(),
+		base:      newEmptyBase(),
 		MessageID: data.DFLT_MSGID,
 	}
 	c.CommandID = data.DELIVER_SM_RESP

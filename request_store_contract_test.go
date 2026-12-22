@@ -28,7 +28,7 @@ func TestDefaultStoreDuplicateSequenceHasOneReservation(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			<-start
-			results <- result{request, copiedStore.Set(context.Background(), request)}
+			results <- result{request, copiedStore.Reserve(context.Background(), request)}
 		}()
 	}
 	close(start)
@@ -47,7 +47,7 @@ func TestDefaultStoreDuplicateSequenceHasOneReservation(t *testing.T) {
 	if winners != 1 {
 		t.Fatalf("successful duplicate reservations = %d, want 1", winners)
 	}
-	stored, exists := store.Get(context.Background(), 71)
+	stored, exists, _ := store.Get(context.Background(), winner.Key())
 	if !exists || stored.Owner != winner.Owner || stored.ID != winner.ID || !stored.TimeSent.Equal(winner.TimeSent) {
 		t.Fatalf("winning reservation replaced: %+v", stored)
 	}
@@ -56,10 +56,10 @@ func TestDefaultStoreDuplicateSequenceHasOneReservation(t *testing.T) {
 func TestDefaultStoreDeletePendingSnapshotAfterWritten(t *testing.T) {
 	store := NewDefaultStore()
 	reserved := Request{PDU: pdu.NewEnquireLink(), Owner: 79, ID: 83}
-	if err := store.Set(context.Background(), reserved); err != nil {
+	if err := store.Reserve(context.Background(), reserved); err != nil {
 		t.Fatal(err)
 	}
-	snapshot, exists := store.Get(context.Background(), reserved.GetSequenceNumber())
+	snapshot, exists, _ := store.Get(context.Background(), reserved.Key())
 	if !exists {
 		t.Fatal("reservation missing")
 	}
@@ -77,10 +77,10 @@ func TestDefaultStoreDeletePendingSnapshotAfterWritten(t *testing.T) {
 func TestDefaultStoreWrittenAtPreservesReservationTime(t *testing.T) {
 	store := NewDefaultStore()
 	reserved := Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(123, 456), Owner: 89, ID: 97, Lineage: 91}
-	if err := store.Set(context.Background(), reserved); err != nil {
+	if err := store.Reserve(context.Background(), reserved); err != nil {
 		t.Fatal(err)
 	}
-	pending, exists := store.Get(context.Background(), reserved.GetSequenceNumber())
+	pending, exists, _ := store.Get(context.Background(), reserved.Key())
 	if !exists || !pending.WrittenAt.IsZero() {
 		t.Fatal("new reservation is already written")
 	}
@@ -88,11 +88,11 @@ func TestDefaultStoreWrittenAtPreservesReservationTime(t *testing.T) {
 	if marked, err := store.MarkWritten(context.Background(), reserved, writtenAt); err != nil || !marked {
 		t.Fatalf("timestamp transition = %t, %v", marked, err)
 	}
-	written, exists := store.Get(context.Background(), reserved.GetSequenceNumber())
+	written, exists, _ := store.Get(context.Background(), reserved.Key())
 	if !exists || written.Lineage != reserved.Lineage || !written.TimeSent.Equal(reserved.TimeSent) || !written.WrittenAt.Equal(writtenAt) {
 		t.Fatalf("timestamp transition changed reservation metadata: %+v", written)
 	}
-	listed := store.List(context.Background())
+	listed, _ := store.List(context.Background())
 	if len(listed) != 1 || listed[0].Lineage != reserved.Lineage || !listed[0].TimeSent.Equal(reserved.TimeSent) || !listed[0].WrittenAt.Equal(writtenAt) {
 		t.Fatalf("List lost written metadata: %+v", listed)
 	}
@@ -118,7 +118,7 @@ func TestDefaultStoreReservationIdentityGuardsCompletion(t *testing.T) {
 		t.Run(change.name, func(t *testing.T) {
 			store := NewDefaultStore()
 			reserved := Request{PDU: pdu.NewEnquireLink(), Owner: 101, ID: 103}
-			if err := store.Set(context.Background(), reserved); err != nil {
+			if err := store.Reserve(context.Background(), reserved); err != nil {
 				t.Fatal(err)
 			}
 			stale := reserved
@@ -129,7 +129,7 @@ func TestDefaultStoreReservationIdentityGuardsCompletion(t *testing.T) {
 			if removed, err := store.Delete(context.Background(), stale); err != nil || removed {
 				t.Fatalf("different identity removed = %t, %v", removed, err)
 			}
-			if stored, exists := store.Get(context.Background(), reserved.GetSequenceNumber()); !exists || stored.Owner != reserved.Owner || stored.ID != reserved.ID {
+			if stored, exists, _ := store.Get(context.Background(), reserved.Key()); !exists || stored.Owner != reserved.Owner || stored.ID != reserved.ID {
 				t.Fatalf("identity guard lost original: %+v", stored)
 			}
 		})
@@ -141,7 +141,7 @@ func TestDefaultStoreSetHonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	request := Request{PDU: pdu.NewEnquireLink(), Owner: 107, ID: 109}
-	if err := store.Set(ctx, request); err != context.Canceled {
+	if err := store.Reserve(ctx, request); err != context.Canceled {
 		t.Fatalf("canceled Set = %v", err)
 	}
 	if length, err := store.Length(context.Background()); err != nil || length != 0 {
@@ -152,7 +152,7 @@ func TestDefaultStoreSetHonorsCancellation(t *testing.T) {
 func TestDefaultStoreMarkWrittenDoesNotChangeReplacement(t *testing.T) {
 	store := NewDefaultStore()
 	original := Request{PDU: pdu.NewEnquireLink(), Owner: 113, ID: 127}
-	if err := store.Set(context.Background(), original); err != nil {
+	if err := store.Reserve(context.Background(), original); err != nil {
 		t.Fatal(err)
 	}
 	if removed, err := store.Delete(context.Background(), original); err != nil || !removed {
@@ -160,7 +160,7 @@ func TestDefaultStoreMarkWrittenDoesNotChangeReplacement(t *testing.T) {
 	}
 	replacement := original
 	replacement.ID++
-	if err := store.Set(context.Background(), replacement); err != nil {
+	if err := store.Reserve(context.Background(), replacement); err != nil {
 		t.Fatal(err)
 	}
 	if marked, err := store.MarkWritten(context.Background(), original, time.Now()); err != nil || marked {
@@ -169,7 +169,7 @@ func TestDefaultStoreMarkWrittenDoesNotChangeReplacement(t *testing.T) {
 	if removed, err := store.Delete(context.Background(), original); err != nil || removed {
 		t.Fatalf("stale delete removed replacement = %t, %v", removed, err)
 	}
-	if stored, exists := store.Get(context.Background(), replacement.GetSequenceNumber()); !exists || stored.ID != replacement.ID || !stored.TimeSent.Equal(replacement.TimeSent) {
+	if stored, exists, _ := store.Get(context.Background(), replacement.Key()); !exists || stored.ID != replacement.ID || !stored.TimeSent.Equal(replacement.TimeSent) {
 		t.Fatalf("replacement lost: %+v", stored)
 	}
 }
@@ -177,7 +177,7 @@ func TestDefaultStoreMarkWrittenDoesNotChangeReplacement(t *testing.T) {
 func TestDefaultStoreCompletionUsesIdentityWithoutTimestamp(t *testing.T) {
 	store := NewDefaultStore()
 	reserved := Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(130, 7), Owner: 131, ID: 137}
-	if err := store.Set(context.Background(), reserved); err != nil {
+	if err := store.Reserve(context.Background(), reserved); err != nil {
 		t.Fatal(err)
 	}
 	snapshot := reserved
@@ -185,7 +185,7 @@ func TestDefaultStoreCompletionUsesIdentityWithoutTimestamp(t *testing.T) {
 	if marked, err := store.MarkWritten(context.Background(), snapshot, time.Unix(140, 11)); err != nil || !marked {
 		t.Fatalf("timestamp metadata changed identity = %t, %v", marked, err)
 	}
-	if stored, exists := store.Get(context.Background(), reserved.GetSequenceNumber()); !exists || !stored.TimeSent.Equal(reserved.TimeSent) {
+	if stored, exists, _ := store.Get(context.Background(), reserved.Key()); !exists || !stored.TimeSent.Equal(reserved.TimeSent) {
 		t.Fatalf("mark changed stored reservation time: %+v", stored)
 	}
 	if removed, err := store.Delete(context.Background(), snapshot); err != nil || !removed {
@@ -196,7 +196,7 @@ func TestDefaultStoreCompletionUsesIdentityWithoutTimestamp(t *testing.T) {
 func TestDefaultStoreMarkWrittenHasOneWinner(t *testing.T) {
 	store := NewDefaultStore()
 	request := Request{PDU: pdu.NewEnquireLink(), Owner: 23, ID: 29}
-	if err := store.Set(context.Background(), request); err != nil {
+	if err := store.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
 	var workers sync.WaitGroup
@@ -227,4 +227,13 @@ func TestDefaultStoreMarkWrittenHasOneWinner(t *testing.T) {
 	if winners != 1 {
 		t.Fatalf("written-state winners=%d, want1", winners)
 	}
+}
+
+func testStoreRows(t *testing.T, store RequestStore) []Request {
+	t.Helper()
+	rows, err := store.List(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
 }

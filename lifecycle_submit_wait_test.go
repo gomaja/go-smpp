@@ -42,7 +42,7 @@ func testLifecycleSubmitCloseCycle(t *testing.T, server, closeFirst bool) {
 		releaseSubmit.Do(func() { close(submitGate) })
 	}
 	var closeDownstream func() error
-	upstream, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return upstreamConn, nil }}, Settings{
+	upstream, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return upstreamConn, nil }}, Settings{SubmitQueueSize: 1,
 		ReadTimeout: time.Hour,
 		OnSubmitError: func(_ pdu.PDU, err error) {
 			if !errors.Is(err, pdu.ErrEncode) {
@@ -53,7 +53,7 @@ func testLifecycleSubmitCloseCycle(t *testing.T, server, closeFirst bool) {
 			<-closeGate
 			closeReturned <- closeDownstream()
 		},
-	}, 0)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,9 +83,9 @@ func testLifecycleSubmitCloseCycle(t *testing.T, server, closeFirst bool) {
 	} else {
 		client, other := net.Pipe()
 		peer = other
-		session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, Settings{
+		session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, Settings{SubmitQueueSize: 1,
 			ReadTimeout: time.Hour, OnPDU: func(pdu.PDU, bool) { forward() },
-		}, 0)
+		})
 		if err != nil {
 			t.Fatal(err)
 		}

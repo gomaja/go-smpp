@@ -27,7 +27,7 @@ func lifecycleWait(t *testing.T, done <-chan struct{}) {
 }
 
 func lifecycleSettings() Settings {
-	return Settings{ReadTimeout: time.Hour, WriteTimeout: time.Second,
+	return Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour, WriteTimeout: time.Second,
 		WindowedRequestTracking: &WindowedRequestTracking{MaxWindowSize: 10, StoreAccessTimeOut: time.Second}}
 }
 
@@ -47,7 +47,7 @@ func TestLifecycleCloseInterruptsWriteAndSubmit(t *testing.T) {
 	defer func() { _ = c.Close() }()
 	defer func() { _ = peer.Close() }()
 	entered := make(chan struct{})
-	v := newTransceivable(NewConnection(&lifecycleWriteConn{Conn: c, entered: entered}), Settings{ReadTimeout: time.Hour}, nil)
+	v := newTransceivable(NewConnection(&lifecycleWriteConn{Conn: c, entered: entered}), Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour}, nil)
 	defer func() { _ = v.Close() }()
 	v.start()
 	if err := v.Submit(pdu.NewEnquireLink()); err != nil {
@@ -87,7 +87,7 @@ func TestLifecycleSubmitResumesWhenWriterDrainsQueue(t *testing.T) {
 	c, peer := net.Pipe()
 	defer func() { _ = peer.Close() }()
 	entered := make(chan struct{})
-	v := newTransceivable(NewConnection(&lifecycleWriteConn{Conn: c, entered: entered}), Settings{ReadTimeout: time.Hour}, nil)
+	v := newTransceivable(NewConnection(&lifecycleWriteConn{Conn: c, entered: entered}), Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour}, nil)
 	defer func() { _ = v.Close() }()
 	v.start()
 	first := pdu.NewEnquireLink()
@@ -127,8 +127,8 @@ type lifecycleGatedReservationStore struct {
 	release chan struct{}
 }
 
-func (s *lifecycleGatedReservationStore) Set(ctx context.Context, request Request) error {
-	if err := s.DefaultStore.Set(ctx, request); err != nil {
+func (s *lifecycleGatedReservationStore) Reserve(ctx context.Context, request Request) error {
+	if err := s.DefaultStore.Reserve(ctx, request); err != nil {
 		return err
 	}
 	close(s.entered)
@@ -251,7 +251,7 @@ func TestLifecycleCanceledQueueWaiterWakesNextProducer(t *testing.T) {
 	conn, cleanup := newPipePair()
 	defer cleanup()
 	writerEntered, writerGate := make(chan struct{}), make(chan struct{})
-	out := newTransmittable(conn, Settings{OnSubmitError: func(_ pdu.PDU, err error) {
+	out := newTransmittable(conn, Settings{SubmitQueueSize: 1, OnSubmitError: func(_ pdu.PDU, err error) {
 		if errors.Is(err, pdu.ErrEncode) {
 			close(writerEntered)
 			<-writerGate
@@ -328,8 +328,8 @@ type lifecycleStopDuringReservationStore struct {
 	stop func()
 }
 
-func (s *lifecycleStopDuringReservationStore) Set(ctx context.Context, request Request) error {
-	if err := s.DefaultStore.Set(ctx, request); err != nil {
+func (s *lifecycleStopDuringReservationStore) Reserve(ctx context.Context, request Request) error {
+	if err := s.DefaultStore.Reserve(ctx, request); err != nil {
 		return err
 	}
 	s.stop()
@@ -362,7 +362,7 @@ func TestLifecycleExpiryCanClose(t *testing.T) {
 	conn, cleanup := newPipePair()
 	defer cleanup()
 	store := NewDefaultStore()
-	_ = store.Set(context.Background(), Request{PDU: pdu.NewSubmitSM(), TimeSent: time.Now().Add(-time.Hour), WrittenAt: time.Now().Add(-time.Hour)})
+	_ = store.Reserve(context.Background(), Request{PDU: pdu.NewSubmitSM(), TimeSent: time.Now().Add(-time.Hour), WrittenAt: time.Now().Add(-time.Hour)})
 	s := lifecycleSettings()
 	s.PduExpireTimeOut, s.ExpireCheckTimer = time.Millisecond, time.Millisecond
 	closed := make(chan struct{})
@@ -386,7 +386,7 @@ func TestLifecycleCloseFromPDUCallback(t *testing.T) {
 	defer func() { _ = peer.Close() }()
 	done := make(chan struct{})
 	var v *transceivable
-	v = newTransceivable(NewConnection(c), Settings{ReadTimeout: time.Hour,
+	v = newTransceivable(NewConnection(c), Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour,
 		OnPDU: func(pdu.PDU, bool) { _ = v.Close(); close(done) }}, nil)
 	v.start()
 	writeWire(t, peer, pdu.NewEnquireLinkResp())
@@ -417,7 +417,7 @@ func TestSessionCloseDiscardsLateRebind(t *testing.T) {
 		close(entered)
 		<-release
 		return fresh, nil
-	}}, Settings{ReadTimeout: time.Hour}, time.Millisecond)
+	}}, Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour}, WithRebindPolicy(RebindPolicy{InitialDelay: time.Millisecond}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +462,7 @@ func TestRebindRetriesConnectionLostDuringOnRebind(t *testing.T) {
 		default:
 			return third, nil
 		}
-	}}, Settings{ReadTimeout: time.Hour,
+	}}, Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour,
 		OnRebind: func() {
 			if callbackCount.Add(1) == 1 {
 				close(entered)
@@ -474,7 +474,7 @@ func TestRebindRetriesConnectionLostDuringOnRebind(t *testing.T) {
 				close(failed)
 			}
 		},
-	}, time.Millisecond)
+	}, WithRebindPolicy(RebindPolicy{InitialDelay: time.Millisecond}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,10 +527,10 @@ type lifecycleSetGate struct {
 	entered, release chan struct{}
 }
 
-func (s *lifecycleSetGate) Set(ctx context.Context, request Request) error {
+func (s *lifecycleSetGate) Reserve(ctx context.Context, request Request) error {
 	close(s.entered)
 	<-s.release
-	return s.DefaultStore.Set(ctx, request)
+	return s.DefaultStore.Reserve(ctx, request)
 }
 
 func TestWindowReservesBeforeWrite(t *testing.T) {
@@ -579,7 +579,7 @@ func TestWindowReservesBeforeWrite(t *testing.T) {
 func TestWindowRetiresWithoutResponseCallback(t *testing.T) {
 	store := NewDefaultStore()
 	r := pdu.NewSubmitSM()
-	_ = store.Set(context.Background(), Request{PDU: r, TimeSent: time.Now()})
+	_ = store.Reserve(context.Background(), Request{PDU: r, Expected: expectedResponse(r), WrittenAt: time.Now(), TimeSent: time.Now()})
 	v := newReceivable(nil, lifecycleSettings(), store)
 	v.handleWindowPdu(r.GetResponse())
 	n, _ := store.Length(context.Background())
@@ -594,8 +594,8 @@ func TestWindowReceiveLoopRetiresWithoutResponseCallback(t *testing.T) {
 	defer func() { _ = peer.Close() }()
 	store := NewDefaultStore()
 	request := pdu.NewSubmitSM()
-	_ = store.Set(context.Background(), Request{PDU: request, TimeSent: time.Now()})
 	v := newTransceivable(NewConnection(c), lifecycleSettings(), store)
+	seedWindowRequest(t, v.out, v.out.newRequest(request))
 	v.start()
 	defer func() { _ = v.Close() }()
 	writeWire(t, peer, request.GetResponse())
@@ -612,7 +612,7 @@ func TestWindowReceiveLoopRetiresWithoutResponseCallback(t *testing.T) {
 func TestWindowGenericNackCompletesRequest(t *testing.T) {
 	store := NewDefaultStore()
 	r := pdu.NewSubmitSM()
-	_ = store.Set(context.Background(), Request{PDU: r, TimeSent: time.Now()})
+	_ = store.Reserve(context.Background(), Request{PDU: r, Expected: expectedResponse(r), WrittenAt: time.Now(), TimeSent: time.Now()})
 	s := lifecycleSettings()
 	var expected, received int
 	s.OnExpectedPduResponse = func(Response) { expected++ }
@@ -635,10 +635,10 @@ type lifecycleSnapshotStore struct {
 	once                       sync.Once
 }
 
-func (s *lifecycleSnapshotStore) List(ctx context.Context) []Request {
-	requests := s.DefaultStore.List(ctx)
+func (s *lifecycleSnapshotStore) List(ctx context.Context) ([]Request, error) {
+	requests, _ := s.DefaultStore.List(ctx)
 	s.once.Do(func() { close(s.snapshot); <-s.release; close(s.resumed) })
-	return requests
+	return requests, ctx.Err()
 }
 
 func TestWindowResponseWinsExpirySnapshot(t *testing.T) {
@@ -646,13 +646,15 @@ func TestWindowResponseWinsExpirySnapshot(t *testing.T) {
 	defer cleanup()
 	store := &lifecycleSnapshotStore{DefaultStore: NewDefaultStore(), snapshot: make(chan struct{}), release: make(chan struct{}), resumed: make(chan struct{})}
 	r := pdu.NewSubmitSM()
-	_ = store.Set(context.Background(), Request{PDU: r, TimeSent: time.Now().Add(-time.Hour), WrittenAt: time.Now().Add(-time.Hour)})
 	s := lifecycleSettings()
 	s.PduExpireTimeOut, s.ExpireCheckTimer = time.Millisecond, time.Millisecond
 	var expired, responses atomic.Int32
 	s.OnExpectedPduResponse = func(Response) { responses.Add(1) }
 	s.OnExpiredPduRequest = func(pdu.PDU) bool { expired.Add(1); return false }
 	v := newTransceivable(conn, s, store)
+	row := v.out.newRequest(r)
+	row.WrittenAt = time.Now().Add(-time.Hour)
+	seedWindowRequest(t, v.out, row)
 	v.start()
 	lifecycleWait(t, store.snapshot)
 	v.in.handleWindowPdu(r.GetResponse())
@@ -668,7 +670,7 @@ func TestWindowZeroExpiryDisabled(t *testing.T) {
 	conn, cleanup := newPipePair()
 	defer cleanup()
 	store := NewDefaultStore()
-	_ = store.Set(context.Background(), Request{PDU: pdu.NewSubmitSM(), TimeSent: time.Now().Add(-time.Hour), WrittenAt: time.Now().Add(-time.Hour)})
+	_ = store.Reserve(context.Background(), Request{PDU: pdu.NewSubmitSM(), TimeSent: time.Now().Add(-time.Hour), WrittenAt: time.Now().Add(-time.Hour)})
 	s := lifecycleSettings()
 	s.ExpireCheckTimer = time.Millisecond
 	var expired atomic.Int32
@@ -720,7 +722,7 @@ func TestRebindCloseLeavesNoWorkers(t *testing.T) {
 			conn, cleanup := newPipePair()
 			cleanups = append(cleanups, cleanup)
 			return conn, nil
-		}}, Settings{ReadTimeout: time.Hour}, time.Millisecond)
+		}}, Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour}, WithRebindPolicy(RebindPolicy{InitialDelay: time.Millisecond}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -746,7 +748,7 @@ func TestLifecycleCloseJoinsExistingAsyncClose(t *testing.T) {
 	defer cleanup()
 	entered, release := make(chan struct{}), make(chan struct{})
 	var callbacks atomic.Int32
-	v := newTransceivable(conn, Settings{ReadTimeout: time.Hour, OnClosed: func(State) {
+	v := newTransceivable(conn, Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour, OnClosed: func(State) {
 		if callbacks.Add(1) == 1 {
 			close(entered)
 			<-release

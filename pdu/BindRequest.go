@@ -28,9 +28,11 @@ type BindRequest struct {
 }
 
 // NewBindRequest returns new bind request.
-func NewBindRequest(t BindingType) (b *BindRequest) {
+func NewBindRequest(t BindingType) *BindRequest { return newBindRequest(t, newBase()) }
+
+func newBindRequest(t BindingType, initial base) (b *BindRequest) {
 	b = &BindRequest{
-		base:             newBase(),
+		base:             initial,
 		BindingType:      t,
 		SystemID:         data.DFLT_SYSID,
 		SystemType:       data.DFLT_SYSTYPE,

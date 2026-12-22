@@ -74,7 +74,7 @@ func TestSessionLifecycleMutualCloseTCP(t *testing.T) {
 		t.Cleanup(func() { _ = peer.Close() })
 		sessions[i], err = NewSession(lifecycleConnector{connect: func() (*Connection, error) {
 			return NewConnection(client), nil
-		}}, Settings{ReadTimeout: time.Hour, OnClosed: func(state State) {
+		}}, Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour, OnClosed: func(state State) {
 			if state != ExplicitClosing {
 				callbackErrors <- fmt.Errorf("session %d closed with state %v", i, state)
 			}
@@ -98,7 +98,7 @@ func TestSessionLifecycleMutualCloseTCP(t *testing.T) {
 				<-releaseCallback
 			}
 			close(completed[i])
-		}}, 0)
+		}})
 		if err != nil {
 			t.Fatal(err)
 		}

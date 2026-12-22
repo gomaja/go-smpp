@@ -77,7 +77,7 @@ func (c *openBindDeadlineConn) Write(b []byte) (int, error) {
 	return c.Conn.Write(b)
 }
 
-func openBindPipe(t *testing.T, timeout time.Duration, writeErr error) (net.Conn, *serverSession, *openBindDeadlineConn, <-chan error) {
+func openBindPipe(t *testing.T, timeout time.Duration, writeErr error) (net.Conn, *ServerSession, *openBindDeadlineConn, <-chan error) {
 	t.Helper()
 	serverConn, peer := net.Pipe()
 	observed := &openBindDeadlineConn{Conn: serverConn, writeErr: writeErr}

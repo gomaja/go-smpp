@@ -82,7 +82,7 @@ func TestSessionCloseCancelsBlockedDefaultDialer(t *testing.T) {
 		}
 		return NonTLSDialer.DialContext(ctx, address)
 	})
-	session, err := NewSession(TRXConnector(dialer, Auth{SMSC: address}), Settings{ReadTimeout: time.Hour}, time.Millisecond)
+	session, err := NewSession(TRXConnector(dialer, Auth{SMSC: address}), Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour}, WithRebindPolicy(RebindPolicy{InitialDelay: time.Millisecond}))
 	if err != nil {
 		t.Fatal(err)
 	}

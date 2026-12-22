@@ -30,14 +30,14 @@ func (s *windowResponseFailureStore) Delete(ctx context.Context, request Request
 	return s.DefaultStore.Delete(ctx, request)
 }
 
-func (s *windowResponseFailureStore) Get(ctx context.Context, sequence int32) (Request, bool) {
+func (s *windowResponseFailureStore) Get(ctx context.Context, sequence RequestKey) (Request, bool, error) {
 	if s.missingGet.Load() {
-		return Request{}, false
+		return Request{}, false, ctx.Err()
 	}
 	if s.failGet.Load() {
 		s.getEntered <- struct{}{}
 		<-ctx.Done()
-		return Request{}, false
+		return Request{}, false, ctx.Err()
 	}
 	return s.DefaultStore.Get(ctx, sequence)
 }
@@ -113,7 +113,7 @@ func TestWindowResponseStoreFailureReleasesLocalCapacity(t *testing.T) {
 			settings.OnExpectedPduResponse = func(response Response) { expected <- response }
 			settings.OnClosePduRequest = func(pdu.PDU) { closed.Add(1) }
 			settings.OnUnexpectedPduResponse = func(pdu.PDU) { unexpected.Add(1) }
-			session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, 0, WithRequestStore(store))
+			session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, WithRequestStore(store))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -125,7 +125,7 @@ func TestWindowResponseStoreFailureReleasesLocalCapacity(t *testing.T) {
 			}
 			frame := windowResponseFrame(t, frames)
 			windowResponseAwait(t, func() bool { return out.writtenCount() == 1 })
-			reservation, ok := store.DefaultStore.Get(context.Background(), first.GetSequenceNumber())
+			reservation, ok, _ := store.DefaultStore.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: first.GetSequenceNumber()})
 			if !ok {
 				t.Fatal("written request has no reservation")
 			}
@@ -182,15 +182,23 @@ func TestWindowResponseStoreFailureReleasesLocalCapacity(t *testing.T) {
 			if _, abandoned := out.lineage.abandoned.Load(reservation.ID); !abandoned || !out.lineage.orphaned.Load() {
 				t.Fatalf("failed response cleanup lost abandoned identity or recovery hint: abandoned=%v hint=%v", abandoned, out.lineage.orphaned.Load())
 			}
-			if _, exists := store.DefaultStore.Get(context.Background(), first.GetSequenceNumber()); !exists {
+			if _, exists, _ := store.DefaultStore.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: first.GetSequenceNumber()}); !exists {
 				t.Fatal("fake cleanup outage did not retain the backend row")
 			}
 			store.failGet.Store(false)
 			store.missingGet.Store(false)
 			store.failDelete.Store(false)
 			windowResponseReclaim(out)
-			if _, exists := store.DefaultStore.Get(context.Background(), first.GetSequenceNumber()); exists {
+			if _, exists, _ := store.DefaultStore.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: first.GetSequenceNumber()}); exists {
 				t.Fatal("healthy recovery retained the already-answered backend row")
+			}
+			select {
+			case response := <-expected:
+				if response.OriginalRequest.ID != reservation.ID {
+					t.Fatal("wrong response identity")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("store failure suppressed local response")
 			}
 			if len(expected) != 0 || closed.Load() != 0 || unexpected.Load() != 0 {
 				t.Fatalf("failed completion was delivered again: expected=%d close=%d unexpected=%d", len(expected), closed.Load(), unexpected.Load())
@@ -264,7 +272,7 @@ func TestWindowResponseStoreFailureBeforeWriteReturnsDoesNotRestoreCapacity(t *t
 	var expected atomic.Int32
 	settings.OnReceivingError = func(err error) { storeErrors <- err }
 	settings.OnExpectedPduResponse = func(Response) { expected.Add(1) }
-	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, 0, WithRequestStore(store))
+	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,8 +323,8 @@ func TestWindowResponseStoreFailureBeforeWriteReturnsDoesNotRestoreCapacity(t *t
 	if written, repairs := out.writtenCount(), out.lineage.repairs.Load(); written != 0 || repairs != 0 {
 		t.Fatalf("completed response was resurrected: written=%d metadata repairs=%d", written, repairs)
 	}
-	if expected.Load() != 0 {
-		t.Fatal("failed response completion also ran the expected-response callback")
+	if expected.Load() != 1 {
+		t.Fatal("failed backend cleanup lost the expected-response callback")
 	}
 	store.failDelete.Store(false)
 	windowResponseReclaim(out)
@@ -333,7 +341,7 @@ func TestWindowResponseCannotCompleteReservationWaitingForAdmission(t *testing.T
 	expected, unexpected := make(chan Response, 4), make(chan pdu.PDU, 4)
 	settings.OnExpectedPduResponse = func(response Response) { expected <- response }
 	settings.OnUnexpectedPduResponse = func(response pdu.PDU) { unexpected <- response }
-	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, 0, WithRequestStore(store))
+	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,9 +358,10 @@ func TestWindowResponseCannotCompleteReservationWaitingForAdmission(t *testing.T
 		submitted <- session.Transceiver().Submit(second)
 	}()
 	id := <-ids
-	windowResponseAwait(t, func() bool { _, exists := store.Get(context.Background(), second.GetSequenceNumber()); return exists })
 	lifecycleAwaitWait(t, id, session.bound().out.callbacks.instance())
-	reservation, _ := store.Get(context.Background(), second.GetSequenceNumber())
+	if n, _ := store.Length(t.Context()); n != 1 {
+		t.Fatalf("blocked submit polluted store: %d", n)
+	}
 	writeWire(t, peer, second.GetResponse())
 	select {
 	case response := <-unexpected:
@@ -364,8 +373,8 @@ func TestWindowResponseCannotCompleteReservationWaitingForAdmission(t *testing.T
 	case <-time.After(2 * time.Second):
 		t.Fatal("response for never-transmitted reservation was not reported")
 	}
-	if current, exists := store.Get(context.Background(), second.GetSequenceNumber()); !exists || !sameReservation(current, reservation) {
-		t.Fatal("unexpected response removed the admission-waiting reservation")
+	if n, _ := store.Length(t.Context()); n != 1 {
+		t.Fatal("unexpected response altered the store")
 	}
 	select {
 	case err := <-submitted:
@@ -419,7 +428,7 @@ func TestWindowRecoverySilentlyReclaimsClosedForeignSessionWithoutExpiry(t *test
 	settings.ExpireCheckTimer = 0
 	var firstCallbacks, foreignCallbacks atomic.Int32
 	settings.OnClosePduRequest = func(pdu.PDU) { firstCallbacks.Add(1) }
-	first, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return firstConn, nil }}, settings, 0, WithRequestStore(store))
+	first, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return firstConn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,7 +458,7 @@ func TestWindowRecoverySilentlyReclaimsClosedForeignSessionWithoutExpiry(t *test
 		}
 		return false
 	}
-	next, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return nextConn, nil }}, settings, 0, WithRequestStore(store))
+	next, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return nextConn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +471,7 @@ func TestWindowRecoverySilentlyReclaimsClosedForeignSessionWithoutExpiry(t *test
 		t.Fatalf("foreign rows did not trigger full-window recovery: %v", err)
 	}
 	out.reclaimWG.Wait()
-	for _, request := range store.List(context.Background()) {
+	for _, request := range testStoreRows(t, store) {
 		if request.Lineage == first.lineage.id {
 			t.Fatalf("expiry-disabled recovery retained foreign reservation sequence=%d", request.GetSequenceNumber())
 		}

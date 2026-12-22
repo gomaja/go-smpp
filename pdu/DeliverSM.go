@@ -24,10 +24,12 @@ type DeliverSM struct {
 }
 
 // NewDeliverSM returns DeliverSM PDU.
-func NewDeliverSM() PDU {
+func NewDeliverSM() PDU { return newDeliverSM(newBase()) }
+
+func newDeliverSM(initial base) PDU {
 	message, _ := NewShortMessage("")
 	c := &DeliverSM{
-		base:                 newBase(),
+		base:                 initial,
 		ServiceType:          data.DFLT_SRVTYPE,
 		SourceAddr:           NewAddress(),
 		DestAddr:             NewAddress(),

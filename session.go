@@ -3,7 +3,6 @@ package gosmpp
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,10 +22,12 @@ type Session struct {
 	callbacks callbackScope
 	c         Connector
 
-	originalOnClosed func(State)
-	settings         Settings
+	invalidStore bool
+	terminal     error
+	reason       CloseReason
+	settings     Settings
 
-	rebindingInterval time.Duration
+	attempt int
 
 	trx atomic.Value // transceivable
 
@@ -46,109 +47,213 @@ type Session struct {
 
 type SessionOption func(session *Session)
 
-// NewSession creates new session for TX, RX, TRX.
-// It connects with Connect, which cannot be cancelled. Use NewSessionContext to abandon
-// the initial connection.
-//
-// Session will `non-stop`, automatically rebind (create new and authenticate connection with SMSC) when
-// unexpected error happened.
-//
-// `rebindingInterval` indicates duration that Session has to wait before rebinding again.
-//
-// Setting `rebindingInterval <= 0` will disable `auto-rebind` functionality.
-func NewSession(c Connector, settings Settings, rebindingInterval time.Duration, opts ...SessionOption) (session *Session, err error) {
-	return newSession(c, settings, rebindingInterval, func() (*Connection, error) {
-		return c.Connect()
-	}, opts...)
+// NewSession connects and authenticates a logical client session.
+func NewSession(c Connector, settings Settings, opts ...SessionOption) (*Session, error) {
+	return newSession(context.Background(), false, c, settings, opts...)
 }
 
-// NewSessionContext creates new session for TX, RX, TRX as NewSession does, using ctx for the
-// initial connection only. ctx must be non-nil. After a session is returned, cancelling or
-// expiring ctx has no effect on it; the session uses its own context for rebinding, ended by Close.
-//
-// If c implements ConnectContext(context.Context) (*Connection, error), ctx is passed to that method.
-// The built-in TXConnector, RXConnector and TRXConnector use it to cancel dialing and bind I/O
-// and close the connection. A custom ConnectContext is responsible for honoring cancellation.
-// A custom Connector lacking ConnectContext must return from Connect before cancellation can finish.
-// If ctx is already done, Connect is not called; if ctx is done when Connect returns, any returned
-// connection is closed and ctx.Err() is returned.
-func NewSessionContext(ctx context.Context, c Connector, settings Settings, rebindingInterval time.Duration, opts ...SessionOption) (session *Session, err error) {
+// NewSessionContext limits the initial connection only. Rebinding has its own lifetime.
+func NewSessionContext(ctx context.Context, c Connector, settings Settings, opts ...SessionOption) (*Session, error) {
 	if ctx == nil {
 		panic("gosmpp: nil context")
 	}
-	return newSession(c, settings, rebindingInterval, func() (*Connection, error) {
-		if connector, ok := c.(contextConnector); ok {
-			return connector.ConnectContext(ctx)
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		conn, err := c.Connect()
-		if contextErr := ctx.Err(); contextErr != nil {
-			if conn != nil {
-				_ = conn.Close()
-			}
-			return nil, contextErr
-		}
-		return conn, err
-	}, opts...)
+	return newSession(ctx, true, c, settings, opts...)
 }
 
-func newSession(c Connector, settings Settings, rebindingInterval time.Duration, initialConnect func() (*Connection, error), opts ...SessionOption) (session *Session, err error) {
-	if settings.ReadTimeout <= 0 || settings.ReadTimeout <= settings.EnquireLink {
-		return nil, fmt.Errorf("invalid settings: ReadTimeout must greater than max(0, EnquireLink)")
+func (s Settings) validate() error {
+	k := s.Keepalive
+	switch {
+	case s.ReadTimeout < 0 || s.WriteTimeout < 0 || s.CleanupTimeout < 0:
+		return errors.New("negative session timeout")
+	case s.MaxInFlightRequests < 0 || s.SubmitQueueSize < 0 || s.MaxUnresolvedRequests < 0 || s.MaxPendingBytes < 0 || s.ReadBufferSize < 0:
+		return errors.New("negative session capacity")
+	case s.SequenceHighWater < 0 || s.SequenceMode > SequenceAlwaysAssign:
+		return errors.New("invalid sequence settings")
+	case !s.Rebind.valid():
+		return errors.New("invalid rebind policy")
+	case k.Interval < 0 || k.ResponseLimit < 0 || k.MaxMissed < 0 || (s.ReadTimeout > 0 && k.Interval >= s.ReadTimeout):
+		return errors.New("invalid keepalive settings")
 	}
-	var requestStore RequestStore = nil
-	if settings.WindowedRequestTracking != nil {
-		requestStore = NewDefaultStore()
-		if settings.MaxWindowSize == 0 {
-			return nil, ErrWindowSizeEqualZero
+	if s.WindowedRequestTracking != nil {
+		if s.MaxWindowSize <= 0 {
+			return ErrWindowSizeEqualZero
 		}
-		if settings.StoreAccessTimeOut == 0 {
-			return nil, ErrStoreAccessTimeOutEqualZero
+		if s.StoreAccessTimeOut <= 0 {
+			return ErrStoreAccessTimeOutEqualZero
 		}
-		if settings.PduExpireTimeOut > 0 && settings.ExpireCheckTimer == 0 {
-			return nil, ErrExpireCheckTimerNotSet
+		if s.PduExpireTimeOut < 0 || s.ExpireCheckTimer < 0 {
+			return errors.New("negative expiry duration")
+		}
+		if s.PduExpireTimeOut > 0 && s.ExpireCheckTimer == 0 {
+			return ErrExpireCheckTimerNotSet
 		}
 	}
+	return nil
+}
 
-	conn, err := initialConnect()
-	if err == nil {
-		session = &Session{
-			c:                 c,
-			rebindingInterval: rebindingInterval,
-			originalOnClosed:  settings.OnClosed,
-			requestStore:      requestStore,
+func WithRebindPolicy(policy RebindPolicy) SessionOption {
+	return func(s *Session) { s.settings.Rebind = policy }
+}
+
+func newSession(ctx context.Context, useContext bool, c Connector, settings Settings, opts ...SessionOption) (*Session, error) {
+	settings.metrics = &metrics{}
+	s := &Session{c: c, settings: settings, closeDone: make(chan struct{})}
+	if w := settings.WindowedRequestTracking; w != nil {
+		copyWindow := *w
+		s.settings.WindowedRequestTracking = &copyWindow
+		s.requestStore = NewDefaultStore()
+	}
+	for _, opt := range opts {
+		if opt == nil {
+			return nil, errors.New("nil session option")
 		}
-
-		for _, opt := range opts {
-			opt(session)
+		opt(s)
+	}
+	if err := s.settings.validate(); err != nil {
+		return nil, err
+	}
+	if isNil(c) || s.invalidStore || isNil(ctx) {
+		return nil, errors.New("invalid connector, context or store")
+	}
+	if builtIn, ok := c.(*connector); ok {
+		cfg := *builtIn
+		if settings.ReadBufferSize > 0 && cfg.readBufferSize >= 0 {
+			cfg.readBufferSize = settings.ReadBufferSize
 		}
-
-		session.ctx, session.cancel = context.WithCancel(context.Background())
-		session.closeDone = make(chan struct{})
-		session.settings = settings
-		session.settings.OnClosed = func(state State) {
-			if session.originalOnClosed != nil {
-				session.originalOnClosed(state)
+		cfg.newGenerator = settings.NewSequenceGenerator
+		s.c = &cfg
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	conn, err := s.connect(ctx, useContext)
+	if err != nil {
+		return nil, err
+	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.settings.OnClosed = func(state State) {
+		s.settings.metrics.ActiveSessions.Add(-1)
+		// A rebind worker deliberately stops its old generation. Only a
+		// spontaneous loss needs a new policy decision.
+		retry := false
+		replacing := state == ExplicitClosing && atomic.LoadInt32(&s.rebinding) != 0
+		if atomic.LoadInt32(&s.state) == Alive && !replacing {
+			old := s.bound()
+			cause := old.out.terminalError()
+			retry = state != ExplicitClosing && s.decideRebind(old, old.reason, cause)
+			if !retry {
+				// A reentrant Close joins this decision and preserves its cause.
+				s.terminate(old.reason, cause)
 			}
-			if state != ExplicitClosing && rebindingInterval > 0 {
-				session.rebind()
-			}
 		}
-		// Publish before starting workers so immediate failure sees this generation.
-		trans := newTransceivable(conn, session.settings, session.requestStore)
-		trans.callbacks.parent = &session.callbacks
-		session.lineage = trans.out.lineage
-		session.lineage.managed = true
-		session.trx.Store(trans)
-		trans.start()
+		if settings.OnClosed != nil {
+			settings.OnClosed(state)
+		}
+		if retry {
+			s.rebind()
+		}
 	}
-	return
+	trans := s.publish(conn)
+	trans.start()
+	s.notifyBound(trans)
+	return s, nil
+}
+
+func (s *Session) connect(ctx context.Context, useContext bool) (conn *Connection, err error) {
+	m := s.settings.metrics
+	m.BindAttempts.Add(1)
+	m.PendingBinds.Add(1)
+	defer func() {
+		m.PendingBinds.Add(-1)
+		if err != nil {
+			m.BindFailed.Add(1)
+			o := s.settings.Observability
+			if o.Logger != nil || o.Hooks.OnError != nil {
+				invokeExternalCallback(&s.callbacks, func() { o.failure(0, err) })
+			}
+		} else {
+			m.BindSucceeded.Add(1)
+		}
+		if h := s.settings.Observability.Hooks.OnBind; h != nil {
+			var id SessionID
+			if conn != nil {
+				id = conn.id
+			}
+			invokeExternalCallback(&s.callbacks, func() { h(BindEvent{id, s.bindingType(), classifyRebind(0, err).BindStatus, safeError(err)}) })
+		}
+	}()
+	var gen SequenceGenerator
+	if _, builtIn := s.c.(*connector); !builtIn && s.settings.NewSequenceGenerator != nil {
+		gen = s.settings.NewSequenceGenerator()
+		if isNil(gen) {
+			return nil, errors.New("nil sequence generator")
+		}
+	}
+	if cc, ok := s.c.(contextConnector); ok && useContext {
+		conn, err = cc.ConnectContext(ctx)
+	} else {
+		conn, err = s.c.Connect()
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err == nil && (conn == nil || isNil(conn.conn)) {
+		err = errors.New("connector returned nil connection")
+	}
+	if err == nil && gen != nil {
+		conn.generator = gen
+	}
+	if err != nil {
+		if conn != nil && !isNil(conn.conn) {
+			_ = conn.Close()
+		}
+		return nil, err
+	}
+	conn.id = nextSessionID()
+	return conn, nil
+}
+
+func (s *Session) publish(conn *Connection) *transceivable {
+	trans := newTransceivable(conn, s.settings, s.requestStore)
+	trans.callbacks.parent = &s.callbacks
+	trans.settings.metrics.BindAttempts.Store(1)
+	trans.settings.metrics.BindSucceeded.Store(1)
+	trans.settings.metrics.ActiveSessions.Store(1)
+	if s.lineage == nil {
+		s.lineage = trans.out.lineage
+		s.lineage.managed = true
+	} else {
+		trans.out.lineage = s.lineage
+	}
+	trans.in.onTerminal = func(err error) bool {
+		if atomic.LoadInt32(&s.state) != Alive {
+			return true
+		}
+		reason := CloseReasonTransportError
+		if errors.Is(err, pdu.ErrInvalidCommandLength) {
+			reason = CloseReasonProtocolError
+		}
+		if !s.decideRebind(trans, reason, err) {
+			// Record definitive transport/protocol termination before OnReceivingError
+			// so a reentrant Session.Close() preserves the real cause.
+			s.recordTerminal(reason, err)
+		}
+		return true
+	}
+	s.settings.metrics.ActiveSessions.Add(1)
+	s.trx.Store(trans)
+	return trans
+}
+
+func (s *Session) notifyBound(t *transceivable) {
+	if h := s.settings.Observability.Hooks.OnSessionBound; h != nil {
+		invokeExternalCallback(&s.callbacks, func() { h(SessionEvent{s.info(t)}) })
+	}
 }
 
 func WithRequestStore(store RequestStore) SessionOption {
 	return func(s *Session) {
+		s.invalidStore = isNil(store)
 		s.requestStore = store
 	}
 }
@@ -199,11 +304,33 @@ func (s *Session) GetWindowSize() (int, error) {
 // A custom Connector lacking ConnectContext must return from
 // Connect before that wait can finish.
 func (s *Session) Close() error {
+	s.terminate(CloseReasonExplicit, ErrConnectionClosing)
+	if !joinCallbackScope(&s.callbacks, s.closeDone) {
+		return nil
+	}
+	return s.closeErr
+}
+
+func (s *Session) recordTerminal(reason CloseReason, cause error) {
+	s.mu.Lock()
+	if s.reason == CloseReasonUnknown {
+		s.reason = reason
+		s.terminal = cause
+	}
+	s.mu.Unlock()
+}
+
+func (s *Session) terminate(reason CloseReason, cause error) {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		if s.closeDone == nil {
 			s.closeDone = make(chan struct{})
 		}
+		if s.reason == CloseReasonUnknown {
+			s.terminal = cause
+			s.reason = reason
+		}
+		reason, cause = s.reason, s.terminal
 		atomic.StoreInt32(&s.state, Closed)
 		if s.cancel != nil {
 			s.cancel()
@@ -227,12 +354,15 @@ func (s *Session) Close() error {
 			if s.lineage != nil {
 				s.lineage.markLineageClosed()
 			}
+			if h := s.settings.Observability.Hooks.OnSessionClosed; h != nil {
+				var id SessionID
+				if bound != nil {
+					id = bound.SessionID()
+				}
+				h(SessionCloseEvent{id, reason, safeError(cause)})
+			}
 		}()
 	})
-	if !joinCallbackScope(&s.callbacks, s.closeDone) {
-		return nil
-	}
-	return s.closeErr
 }
 
 func (s *Session) close() error {
@@ -244,6 +374,30 @@ func (s *Session) close() error {
 
 type contextConnector interface {
 	ConnectContext(context.Context) (*Connection, error)
+}
+
+// The rebind worker waits for the old generation's OnClosed to return
+// before advancing the counter, so both see the same upcoming attempt.
+func (s *Session) decideRebind(trans *transceivable, reason CloseReason, cause error) bool {
+	trans.retryOnce.Do(func() {
+		policy := s.settings.Rebind
+		attempt := s.nextRebindAttempt(trans)
+		trans.willRetry = policy.enabled() && reason != CloseReasonProtocolError &&
+			(policy.MaxAttempts == 0 || attempt <= policy.MaxAttempts) &&
+			policy.retry(classifyRebind(attempt, cause))
+	})
+	return trans.willRetry
+}
+
+func (s *Session) nextRebindAttempt(old *transceivable) int {
+	end := time.Now()
+	if stopped := old.stoppedAt.Load(); stopped != nil {
+		end = *stopped
+	}
+	if end.Sub(old.boundAt) >= s.settings.Rebind.StableAfter {
+		return 1
+	}
+	return s.attempt + 1
 }
 
 func (s *Session) rebind() {
@@ -274,18 +428,37 @@ func (s *Session) rebind() {
 			}
 			s.mu.Unlock()
 		}()
-		if old := s.bound(); old != nil {
+		policy := s.settings.Rebind
+		old := s.bound()
+		failure := RebindFailure{Attempt: 1}
+		if old != nil {
 			old.stop(ExplicitClosing)
 			<-old.done
 		}
 		for s.ctx.Err() == nil {
-			var conn *Connection
-			var err error
-			if connector, ok := s.c.(contextConnector); ok {
-				conn, err = connector.ConnectContext(s.ctx)
-			} else {
-				conn, err = s.c.Connect()
+			if old != nil {
+				attempt := s.nextRebindAttempt(old)
+				if policy.MaxAttempts > 0 && attempt > policy.MaxAttempts {
+					s.terminate(old.reason, old.out.terminalError())
+					return
+				}
+				failure = classifyRebind(attempt, old.out.terminalError())
+				old = nil
 			}
+			s.attempt = failure.Attempt
+			delay := policy.delay(s.attempt)
+			if h := s.settings.Observability.Hooks.OnRebind; h != nil {
+				h(RebindEvent{SessionID: s.bound().SessionID(), Attempt: s.attempt, Delay: delay, Kind: failure.Kind, Err: safeError(failure.Err)})
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-s.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			s.settings.metrics.RebindAttempts.Add(1)
+			conn, err := s.connect(s.ctx, true)
 			s.mu.Lock()
 			if atomic.LoadInt32(&s.state) != Alive {
 				s.mu.Unlock()
@@ -295,20 +468,24 @@ func (s *Session) rebind() {
 				return
 			}
 			if err == nil {
-				trans := newTransceivable(conn, s.settings, s.requestStore)
-				trans.callbacks.parent = &s.callbacks
-				trans.out.lineage = s.lineage
-				s.trx.Store(trans)
+				trans := s.publish(conn)
 				trans.start()
 				s.mu.Unlock()
+				s.notifyBound(trans)
 				if s.settings.OnRebind != nil {
 					invokeCallback(&s.callbacks, s.settings.OnRebind)
 				}
 				s.mu.Lock()
 				if atomic.LoadInt32(&s.state) == Alive && !trans.isAlive() {
 					s.mu.Unlock()
-					trans.stop(ExplicitClosing)
+					// If peer unbind halted outbound admission while unbind_resp is
+					// still being written, let the reader finish the terminal reply
+					// instead of aborting the transport with ExplicitClosing.
+					if !errors.Is(trans.out.terminalError(), ErrPeerUnbind) {
+						trans.stop(ExplicitClosing)
+					}
 					<-trans.done
+					old = trans
 					continue
 				}
 				// Reset under the publication lock: a later failure can start its
@@ -321,14 +498,48 @@ func (s *Session) rebind() {
 			if s.settings.OnRebindingError != nil {
 				invokeCallback(&s.callbacks, func() { s.settings.OnRebindingError(err) })
 			}
-			timer := time.NewTimer(s.rebindingInterval)
-			select {
-			case <-s.ctx.Done():
-				timer.Stop()
+			failure = classifyRebind(s.attempt+1, err)
+
+			if (policy.MaxAttempts > 0 && s.attempt >= policy.MaxAttempts) || !policy.retry(failure) {
+				reason := CloseReasonTransportError
+				if failure.Kind == RebindFailureProtocol {
+					reason = CloseReasonProtocolError
+				}
+				s.terminate(reason, err)
 				return
-			case <-timer.C:
 			}
 		}
 	}()
 	joinCallbackScope(&s.callbacks, done)
+}
+
+func (s *Session) Done() <-chan struct{}    { return s.closeDone }
+func (s *Session) ClosedErr() error         { s.mu.Lock(); defer s.mu.Unlock(); return s.terminal }
+func (s *Session) CloseReason() CloseReason { s.mu.Lock(); defer s.mu.Unlock(); return s.reason }
+func (s *Session) Stats() MetricsSnapshot   { return s.settings.metrics.snapshot() }
+func (s *Session) Submit(p pdu.PDU) error   { return s.bound().Submit(p) }
+func (s *Session) SubmitContext(ctx context.Context, p pdu.PDU) error {
+	return s.bound().SubmitContext(ctx, p)
+}
+
+func (s *Session) TrySubmit(p pdu.PDU) error { return s.bound().TrySubmit(p) }
+func (s *Session) Request(ctx context.Context, p pdu.PDU) (pdu.PDU, error) {
+	return s.bound().Request(ctx, p)
+}
+
+func (s *Session) NextSequence() (int32, error) { return s.bound().NextSequence() }
+func (s *Session) SessionInfo() (SessionInfo, bool) {
+	t := s.bound()
+	if t == nil || !t.isAlive() {
+		return SessionInfo{}, false
+	}
+	return s.info(t), true
+}
+
+func (s *Session) info(t *transceivable) SessionInfo {
+	id := t.conn.clientID
+	if id == "" {
+		id = t.SystemID()
+	}
+	return SessionInfo{ID: t.SessionID(), SystemID: id, SMSCSystemID: t.SystemID(), BindingType: s.bindingType(), Capabilities: t.PeerCapabilities(), LocalAddr: t.conn.LocalAddr(), RemoteAddr: t.conn.RemoteAddr(), BoundAt: t.boundAt}
 }

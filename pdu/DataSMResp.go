@@ -16,7 +16,7 @@ type DataSMResp struct {
 // NewDataSMResp returns DataSMResp.
 func NewDataSMResp() PDU {
 	c := &DataSMResp{
-		base:      newBase(),
+		base:      newEmptyBase(),
 		MessageID: data.DFLT_MSGID,
 	}
 	c.CommandID = data.DATA_SM_RESP

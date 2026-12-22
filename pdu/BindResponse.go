@@ -16,7 +16,7 @@ type BindResp struct {
 // NewBindResp returns BindResp.
 func NewBindResp(req BindRequest) (c *BindResp) {
 	c = &BindResp{
-		base: newBase(),
+		base: newEmptyBase(),
 	}
 	c.SequenceNumber = req.SequenceNumber
 
@@ -37,7 +37,7 @@ func NewBindResp(req BindRequest) (c *BindResp) {
 // NewBindTransmitterResp returns new bind transmitter resp.
 func NewBindTransmitterResp() PDU {
 	c := &BindResp{
-		base: newBase(),
+		base: newEmptyBase(),
 	}
 	c.CommandID = data.BIND_TRANSMITTER_RESP
 	return c
@@ -46,7 +46,7 @@ func NewBindTransmitterResp() PDU {
 // NewBindTransceiverResp returns new bind transceiver resp.
 func NewBindTransceiverResp() PDU {
 	c := &BindResp{
-		base: newBase(),
+		base: newEmptyBase(),
 	}
 	c.CommandID = data.BIND_TRANSCEIVER_RESP
 	return c
@@ -55,7 +55,7 @@ func NewBindTransceiverResp() PDU {
 // NewBindReceiverResp returns new bind receiver resp.
 func NewBindReceiverResp() PDU {
 	c := &BindResp{
-		base: newBase(),
+		base: newEmptyBase(),
 	}
 	c.CommandID = data.BIND_RECEIVER_RESP
 	return c

@@ -70,7 +70,7 @@ func TestBindingSMSC_Error(t *testing.T) {
 	checker := func(t *testing.T, c Connector) {
 		conn, err := c.Connect()
 		require.ErrorContains(t, err, "Invalid system ID")
-		_ = conn.Close()
+		require.Nil(t, conn)
 	}
 
 	t.Run("TX", func(t *testing.T) {

@@ -12,7 +12,7 @@ import (
 )
 
 type writtenCounterStore interface {
-	Set(context.Context, gosmpp.Request) error
+	Reserve(context.Context, gosmpp.Request) error
 	MarkWritten(context.Context, gosmpp.Request, time.Time) (bool, error)
 	Delete(context.Context, gosmpp.Request) (bool, error)
 	Clear(context.Context) error
@@ -34,12 +34,12 @@ func TestCustomStoreWrittenLengthTracksTransitions(t *testing.T) {
 	other := gosmpp.Request{PDU: pdu.NewSubmitSM(), Owner: 107, ID: 109, WrittenAt: time.Unix(2, 0)}
 	enquiry := gosmpp.Request{PDU: pdu.NewEnquireLink(), Owner: 101, ID: 113, WrittenAt: time.Unix(2, 0)}
 	for _, r := range []gosmpp.Request{pending, enquiry} {
-		if err := store.Set(ctx, r); err != nil {
+		if err := store.Reserve(ctx, r); err != nil {
 			t.Fatal(err)
 		}
 	}
 	assertWrittenCounter(t, store, 0, 0)
-	if err := store.Set(ctx, other); err != nil {
+	if err := store.Reserve(ctx, other); err != nil {
 		t.Fatal(err)
 	}
 	assertWrittenCounter(t, store, 0, 1)
@@ -52,7 +52,7 @@ func TestCustomStoreWrittenLengthTracksTransitions(t *testing.T) {
 	assertWrittenCounter(t, store, 0, 2)
 	assertWrittenCounter(t, store, 101, 1)
 	assertWrittenCounter(t, store, 107, 1)
-	if err := store.Set(ctx, pending); !errors.Is(err, gosmpp.ErrSequenceInUse) {
+	if err := store.Reserve(ctx, pending); !errors.Is(err, gosmpp.ErrSequenceInUse) {
 		t.Fatalf("duplicate Set=%v", err)
 	}
 	if marked, err := store.MarkWritten(ctx, pending, time.Unix(4, 0)); err != nil || marked {
@@ -78,7 +78,7 @@ func TestCustomStoreWrittenLengthTracksTransitions(t *testing.T) {
 	}
 	assertWrittenCounter(t, store, 0, 1)
 	legacy := gosmpp.Request{PDU: pdu.NewSubmitSM(), ID: 127, WrittenAt: time.Unix(5, 0)}
-	if err := store.Set(ctx, legacy); err != nil {
+	if err := store.Reserve(ctx, legacy); err != nil {
 		t.Fatal(err)
 	}
 	assertWrittenCounter(t, store, 0, 2)
@@ -95,15 +95,15 @@ func TestCustomStoreWrittenLengthHonorsCancellation(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	written := gosmpp.Request{PDU: pdu.NewSubmitSM(), Owner: 131, ID: 137, WrittenAt: time.Unix(6, 0)}
-	if err := store.Set(canceled, written); !errors.Is(err, context.Canceled) {
+	if err := store.Reserve(canceled, written); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled Set=%v", err)
 	}
 	assertWrittenCounter(t, store, 0, 0)
-	if err := store.Set(context.Background(), written); err != nil {
+	if err := store.Reserve(context.Background(), written); err != nil {
 		t.Fatal(err)
 	}
 	pending := gosmpp.Request{PDU: pdu.NewSubmitSM(), Owner: 131, ID: 139}
-	if err := store.Set(context.Background(), pending); err != nil {
+	if err := store.Reserve(context.Background(), pending); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.MarkWritten(canceled, pending, time.Unix(7, 0)); !errors.Is(err, context.Canceled) {
@@ -125,7 +125,7 @@ func TestCustomStoreWrittenLengthHonorsCancellation(t *testing.T) {
 func TestCustomStoreWrittenLengthHasOneConcurrentTransition(t *testing.T) {
 	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewSubmitSM(), Owner: 149, ID: 151}
-	if err := store.Set(context.Background(), request); err != nil {
+	if err := store.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
 	const contenders = 32

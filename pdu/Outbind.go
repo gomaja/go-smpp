@@ -12,9 +12,11 @@ type Outbind struct {
 }
 
 // NewOutbind returns Outbind PDU.
-func NewOutbind() PDU {
+func NewOutbind() PDU { return newOutbind(newBase()) }
+
+func newOutbind(initial base) PDU {
 	c := &Outbind{
-		base: newBase(),
+		base: initial,
 	}
 	c.CommandID = data.OUTBIND
 	return c

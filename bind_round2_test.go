@@ -121,7 +121,7 @@ func TestBindLifecycleCancellationJoinsOwnedDialer(t *testing.T) {
 	lifecycleWait(t, dialer.entered)
 	cancel()
 	lifecycleWait(t, dialer.canceled)
-	lifecycleAwaitJoin(t, returned, "connectContext(")
+	lifecycleAwaitJoin(t, returned, "dialConnection(")
 	close(dialer.release)
 	if result := waitBindResult(t, results); !errors.Is(result.err, context.Canceled) {
 		t.Errorf("connect error = %v, want context cancellation", result.err)

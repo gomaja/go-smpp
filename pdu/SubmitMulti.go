@@ -23,10 +23,12 @@ type SubmitMulti struct {
 }
 
 // NewSubmitMulti returns NewSubmitMulti PDU.
-func NewSubmitMulti() PDU {
+func NewSubmitMulti() PDU { return newSubmitMulti(newBase()) }
+
+func newSubmitMulti(initial base) PDU {
 	message, _ := NewShortMessage("")
 	c := &SubmitMulti{
-		base:                 newBase(),
+		base:                 initial,
 		ServiceType:          data.DFLT_SRVTYPE,
 		SourceAddr:           NewAddress(),
 		DestAddrs:            NewDestinationAddresses(),

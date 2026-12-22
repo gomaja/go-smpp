@@ -12,7 +12,7 @@ type UnbindResp struct {
 // NewUnbindResp returns UnbindResp.
 func NewUnbindResp() PDU {
 	c := &UnbindResp{
-		base: newBase(),
+		base: newEmptyBase(),
 	}
 	c.CommandID = data.UNBIND_RESP
 	return c

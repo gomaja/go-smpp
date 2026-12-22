@@ -18,7 +18,7 @@ type windowCountStore struct {
 	lists atomic.Int32
 }
 
-func (s *windowCountStore) List(ctx context.Context) []Request {
+func (s *windowCountStore) List(ctx context.Context) ([]Request, error) {
 	s.lists.Add(1)
 	return s.DefaultStore.List(ctx)
 }
@@ -46,14 +46,14 @@ func TestWindowReservationPreservesSubmissionTime(t *testing.T) {
 	before := time.Now()
 	go func() { defer close(done); _, _ = v.out.write(request) }()
 	lifecycleWait(t, gate.entered)
-	reserved, exists := store.Get(context.Background(), request.GetSequenceNumber())
+	reserved, exists, _ := store.Get(context.Background(), RequestKey{Owner: v.out.owner, Sequence: request.GetSequenceNumber()})
 	if !exists || reserved.TimeSent.Before(before) || !reserved.WrittenAt.IsZero() {
 		t.Errorf("reservation lacks submission timestamp: %+v", reserved)
 	}
 	writeReleased := time.Now()
 	close(gate.release)
 	lifecycleWait(t, done)
-	written, exists := store.Get(context.Background(), request.GetSequenceNumber())
+	written, exists, _ := store.Get(context.Background(), RequestKey{Owner: v.out.owner, Sequence: request.GetSequenceNumber()})
 	if !exists || !written.TimeSent.Equal(reserved.TimeSent) || written.WrittenAt.Before(writeReleased) {
 		t.Errorf("write completion changed original submission time: before=%v after=%v", reserved.TimeSent, written.TimeSent)
 	}
@@ -67,7 +67,7 @@ func TestWindowWriterCallbackRejectsOwnFullQueue(t *testing.T) {
 			settings := lifecycleSettings()
 			settings.MaxWindowSize = 1
 			store := NewDefaultStore()
-			if err := store.Set(context.Background(), Request{PDU: pdu.NewSubmitSM(), WrittenAt: time.Now()}); err != nil {
+			if err := store.Reserve(context.Background(), Request{PDU: pdu.NewSubmitSM(), WrittenAt: time.Now()}); err != nil {
 				t.Fatal(err)
 			}
 			entered, release, returned := make(chan struct{}), make(chan struct{}), make(chan error, 1)
@@ -122,14 +122,14 @@ func TestWindowDuplicateSequenceRetainsOriginalReservation(t *testing.T) {
 	if _, err := out.write(first); err != nil {
 		t.Fatal(err)
 	}
-	original, _ := store.Get(context.Background(), first.GetSequenceNumber())
+	original, _, _ := store.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: first.GetSequenceNumber()})
 	n, err := out.write(second)
 	if !errors.Is(err, ErrSequenceInUse) || n != 0 {
 		t.Errorf("duplicate sequence result: bytes=%d error=%v", n, err)
 	} else if out.check(second, n, err) {
 		t.Error("duplicate sequence closed healthy transport")
 	}
-	retained, ok := store.Get(context.Background(), first.GetSequenceNumber())
+	retained, ok, _ := store.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: first.GetSequenceNumber()})
 	if !ok || retained.ID != original.ID || retained.PDU != first {
 		t.Errorf("original correlation replaced: %+v", retained)
 	}
@@ -147,7 +147,7 @@ func BenchmarkTrackedWrite(b *testing.B) {
 			defer func() { _ = out.close(ExplicitClosing) }()
 			ctx := context.Background()
 			for range occupancy {
-				if err := store.Set(ctx, Request{PDU: pdu.NewSubmitSM(), TimeSent: time.Now(), WrittenAt: time.Now()}); err != nil {
+				if err := store.Reserve(ctx, Request{PDU: pdu.NewSubmitSM(), TimeSent: time.Now(), WrittenAt: time.Now()}); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -158,7 +158,7 @@ func BenchmarkTrackedWrite(b *testing.B) {
 				if _, err := out.write(request); err != nil {
 					b.Fatal(err)
 				}
-				entry, ok := store.Get(ctx, request.GetSequenceNumber())
+				entry, ok, _ := store.Get(ctx, RequestKey{Owner: out.owner, Sequence: request.GetSequenceNumber()})
 				if !ok {
 					b.Fatal("reservation missing")
 				}
@@ -196,7 +196,7 @@ func TestWindowSharedSessionsPreserveOrphanLineageAcrossRebind(t *testing.T) {
 			reclaimed <- struct{}{}
 		}
 	}
-	first, err := NewSession(connector, settings, 0, WithRequestStore(store))
+	first, err := NewSession(connector, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestWindowSharedSessionsPreserveOrphanLineageAcrossRebind(t *testing.T) {
 		}
 		return false
 	}
-	other, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return otherConn, nil }}, settings, 0, WithRequestStore(store))
+	other, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return otherConn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,9 +227,7 @@ func TestWindowSharedSessionsPreserveOrphanLineageAcrossRebind(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.failDeletes.Store(true)
-	if err = old.Close(); err != nil {
-		t.Fatal(err)
-	}
+	first.rebind()
 	store.failDeletes.Store(false)
 	other.bound().expireRequests()
 	if _, err = other.bound().out.write(pdu.NewSubmitSM()); !errors.Is(err, ErrWindowsFull) {
@@ -238,7 +236,6 @@ func TestWindowSharedSessionsPreserveOrphanLineageAcrossRebind(t *testing.T) {
 	if stolen.Load() != 0 {
 		t.Errorf("other Session delivered %d orphan callbacks", stolen.Load())
 	}
-	first.rebind()
 	if first.bound() == old {
 		t.Fatal("Session did not publish rebound transport")
 	}
@@ -340,8 +337,8 @@ type windowAdmissionStore struct {
 	admissions chan Request
 }
 
-func (s *windowAdmissionStore) Set(ctx context.Context, request Request) error {
-	err := s.DefaultStore.Set(ctx, request)
+func (s *windowAdmissionStore) Reserve(ctx context.Context, request Request) error {
+	err := s.DefaultStore.Reserve(ctx, request)
 	if err == nil {
 		s.admissions <- request
 	}
@@ -401,7 +398,7 @@ func TestWindowCanceledAdmissionNeverCompletesAsAccepted(t *testing.T) {
 	}
 }
 
-func TestWindowConcurrentSharedSessionSubmitHasSingleSequenceWinner(t *testing.T) {
+func TestWindowConcurrentSharedSessionSubmitUsesSeparateKeys(t *testing.T) {
 	store := NewDefaultStore()
 	aConn, cleanA := newPipePair()
 	defer cleanA()
@@ -410,12 +407,12 @@ func TestWindowConcurrentSharedSessionSubmitHasSingleSequenceWinner(t *testing.T
 	settings := lifecycleSettings()
 	var submitErrors atomic.Int32
 	settings.OnSubmitError = func(pdu.PDU, error) { submitErrors.Add(1) }
-	a, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return aConn, nil }}, settings, 0, WithRequestStore(store))
+	a, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return aConn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	b, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return bConn, nil }}, settings, 0, WithRequestStore(store))
+	b, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return bConn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,10 +439,10 @@ func TestWindowConcurrentSharedSessionSubmitHasSingleSequenceWinner(t *testing.T
 			t.Fatalf("Submit: %v", err)
 		}
 	}
-	if successes != 1 || duplicates != 1 || submitErrors.Load() != 0 {
+	if successes != 2 || duplicates != 0 || submitErrors.Load() != 0 {
 		t.Fatalf("success=%d duplicate=%d callback=%d", successes, duplicates, submitErrors.Load())
 	}
-	if size, _ := store.Length(context.Background()); size != 1 {
+	if size, _ := store.Length(context.Background()); size != 2 {
 		t.Fatalf("shared sequence stored %d reservations", size)
 	}
 }
@@ -552,7 +549,7 @@ func TestWindowDuplicateSubmitNeverReachesWire(t *testing.T) {
 		}
 	}()
 	store := NewDefaultStore()
-	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, lifecycleSettings(), 0, WithRequestStore(store))
+	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, lifecycleSettings(), WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -585,7 +582,7 @@ func TestWindowDuplicateSubmitNeverReachesWire(t *testing.T) {
 	if got := receive(); got.GetSequenceNumber() != sentinel.GetSequenceNumber() {
 		t.Fatalf("duplicate reached wire before sentinel: sequence %d", got.GetSequenceNumber())
 	}
-	stored, exists := store.Get(context.Background(), first.GetSequenceNumber())
+	stored, exists, _ := store.Get(context.Background(), RequestKey{Owner: session.bound().out.owner, Sequence: first.GetSequenceNumber()})
 	if !exists || stored.PDU != first {
 		t.Fatalf("duplicate replaced original correlation: %+v", stored)
 	}

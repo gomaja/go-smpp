@@ -81,15 +81,15 @@ func TestServerUnbindClosesAfterResponseWrite(t *testing.T) {
 	bindPipe(t, c, pdu.Transceiver, 0x34)
 	trx := testServerTransceiver(t, srv)
 	srv.mu.Lock()
-	var session *serverSession
-	for s := range srv.sessions["sys"] {
+	var session *ServerSession
+	for _, s := range srv.sessions["sys"] {
 		session = s
 	}
 	srv.mu.Unlock()
 	writeWire(t, c, pdu.NewUnbind())
 	waitSignal(t, g.entered)
-	if session.closing.Load() || session.closed.Load() {
-		t.Fatal("session marked closing before unbind_resp write completed")
+	if !session.closing.Load() || session.closed.Load() || len(srv.Sessions("sys")) != 0 {
+		t.Fatal("terminal barrier must precede unbind_resp and transport close must follow it")
 	}
 	release.Do(func() { close(g.release) })
 	readWire(t, c)
@@ -113,7 +113,7 @@ func TestServerUnbindDoesNotHideDeliveryTimeout(t *testing.T) {
 	bindPipe(t, c, pdu.Transceiver, 0x34)
 	waitSignal(t, observed.writes) // bind_resp
 	trx := testServerTransceiver(t, srv)
-	if err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
 		t.Fatal(err)
 	}
 	waitSignal(t, observed.writes) // Delivery is stuck because the peer does not read.
@@ -128,7 +128,7 @@ func TestServerUnbindDoesNotHideDeliveryTimeout(t *testing.T) {
 	}
 }
 
-func TestServerDeliveryFailureReportedAfterUnbind(t *testing.T) {
+func TestServerDeliveryFailureClosesBeforeErrorCallback(t *testing.T) {
 	errs := make(chan error, 10)
 	srv, l := pipeServer(t, ServerSettings{OnError: func(err error) { errs <- err }}, 0)
 	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), WriteTimeout: 50 * time.Millisecond}); err != nil {
@@ -148,17 +148,18 @@ func TestServerDeliveryFailureReportedAfterUnbind(t *testing.T) {
 		<-reportRelease
 		report(p, err)
 	}
-	if err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
 		t.Fatal(err)
 	}
 	waitSignal(t, reportEntered)
-	writeWire(t, c, pdu.NewUnbind())
-	readWire(t, c)
+	if len(srv.Sessions("sys")) != 0 {
+		t.Fatal("failed writer remained routable during error callback")
+	}
 	assertConnectionClosed(t, c)
 	release.Do(func() { close(reportRelease) })
 	awaitServerIOExit(t, srv, trx)
 	if len(errs) != 1 {
-		t.Fatalf("delivery failure preceding unbind closure reported %d errors, want 1", len(errs))
+		t.Fatalf("delivery failure preceding closure reported %d errors, want 1", len(errs))
 	}
 	var netErr net.Error
 	if err := <-errs; !errors.As(err, &netErr) || !netErr.Timeout() {
@@ -167,7 +168,7 @@ func TestServerDeliveryFailureReportedAfterUnbind(t *testing.T) {
 }
 
 func TestServerWriteFailureReportedOnceTCP(t *testing.T) {
-	errs := make(chan error, 10)
+	errs := make(chan error, 256)
 	srv, addr := startTestServer(t, ServerSettings{OnError: func(err error) { errs <- err }})
 	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), WriteTimeout: 50 * time.Millisecond}); err != nil {
 		t.Fatal(err)
@@ -189,7 +190,7 @@ func TestServerWriteFailureReportedOnceTCP(t *testing.T) {
 		if err := d.Message.SetMessageWithEncoding(strings.Repeat("x", 150), data.ASCII); err != nil {
 			t.Fatal(err)
 		}
-		err := srv.SubmitToSystemID(ctx, "sys", d)
+		_, err := srv.SubmitToSystemID(ctx, "sys", d)
 		if err != nil {
 			if ctx.Err() != nil {
 				t.Fatalf("socket did not reach a write timeout before the overall deadline: %v", err)
@@ -226,7 +227,7 @@ func testServerTransceiver(t *testing.T, srv *Server) *transceivable {
 	waitForSessions(t, srv, "sys", 1)
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	for s := range srv.sessions["sys"] {
+	for _, s := range srv.sessions["sys"] {
 		return s.trx.Load()
 	}
 	t.Fatal("bound session missing")

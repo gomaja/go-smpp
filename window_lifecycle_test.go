@@ -17,7 +17,7 @@ func TestSessionCloseDoesNotReturnAlreadyClosed(t *testing.T) {
 		peerEOF:     make(chan struct{}),
 		closed:      make(chan struct{}),
 	}
-	s, err := NewSession(windowCloseConnector{conn}, Settings{ReadTimeout: time.Minute}, 0)
+	s, err := NewSession(windowCloseConnector{conn}, Settings{SubmitQueueSize: 1, ReadTimeout: time.Minute})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 	select {

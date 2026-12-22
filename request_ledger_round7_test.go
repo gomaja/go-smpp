@@ -43,15 +43,15 @@ func (s *ledgerFaultRound7Store) fault(sequence int32) int {
 	return s.faults[sequence]
 }
 
-func (s *ledgerFaultRound7Store) Set(ctx context.Context, request Request) error {
+func (s *ledgerFaultRound7Store) Reserve(ctx context.Context, request Request) error {
 	if s.fault(request.GetSequenceNumber()) == ledgerSetAckRound7 {
-		if err := s.DefaultStore.Set(ctx, request); err != nil {
+		if err := s.DefaultStore.Reserve(ctx, request); err != nil {
 			return err
 		}
 		s.committedSets.Add(1)
 		return errLedgerFaultRound7
 	}
-	return s.DefaultStore.Set(ctx, request)
+	return s.DefaultStore.Reserve(ctx, request)
 }
 
 func (s *ledgerFaultRound7Store) Delete(ctx context.Context, request Request) (bool, error) {
@@ -68,11 +68,11 @@ func (s *ledgerFaultRound7Store) Delete(ctx context.Context, request Request) (b
 	return s.DefaultStore.Delete(ctx, request)
 }
 
-func (s *ledgerFaultRound7Store) Get(ctx context.Context, sequence int32) (Request, bool) {
-	if s.fault(sequence) == ledgerGetDeadlineRound7 {
+func (s *ledgerFaultRound7Store) Get(ctx context.Context, sequence RequestKey) (Request, bool, error) {
+	if s.fault(sequence.Sequence) == ledgerGetDeadlineRound7 {
 		s.getDeadlines.Add(1)
 		<-ctx.Done()
-		return Request{}, false
+		return Request{}, false, ctx.Err()
 	}
 	return s.DefaultStore.Get(ctx, sequence)
 }
@@ -124,7 +124,7 @@ func assertLedgerRound7Invariant(t *testing.T, out *transmittable, empty bool) {
 
 type ledgerLineageRound7Store struct{ DefaultStore }
 
-func (*ledgerLineageRound7Store) List(context.Context) []Request { return nil }
+func (*ledgerLineageRound7Store) List(context.Context) ([]Request, error) { return nil, nil }
 
 func TestRequestRecoveryPreservesOtherLineage(t *testing.T) {
 	store := &ledgerLineageRound7Store{DefaultStore: NewDefaultStore()}
@@ -132,13 +132,13 @@ func TestRequestRecoveryPreservesOtherLineage(t *testing.T) {
 	request := recoveryProgressRound7Uncertain(t, out, 1)[0]
 	replacement := request
 	replacement.Lineage++
-	if err := store.Set(context.Background(), replacement); err != nil {
+	if err := store.Reserve(context.Background(), replacement); err != nil {
 		t.Fatal(err)
 	}
 	// A truncated List must not let absence resolution delete an identity
 	// reported by Get as belonging to another lineage.
 	forceCleanupScan(out)
-	if current, exists := store.Get(context.Background(), replacement.GetSequenceNumber()); !exists || current.Lineage != replacement.Lineage {
+	if current, exists, _ := store.Get(context.Background(), replacement.Key()); !exists || current.Lineage != replacement.Lineage {
 		t.Fatal("uncertain cleanup deleted a reservation belonging to another lineage")
 	}
 	if retained, _ := cleanupOutstanding(out); retained != 0 {
@@ -245,7 +245,7 @@ func TestRequestLedgerInvariantWithStoreFaults(t *testing.T) {
 	}
 	t.Cleanup(cleanup)
 	var err error
-	session, err = NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, settings, 0, WithRequestStore(store))
+	session, err = NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}

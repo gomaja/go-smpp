@@ -14,14 +14,14 @@ import (
 func TestCustomStoreMarkWrittenPreservesReservation(t *testing.T) {
 	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(123456780, 0), Owner: 11, ID: 13}
-	if err := store.Set(context.Background(), request); err != nil {
+	if err := store.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
 	sent := time.Unix(123456789, 987654321)
 	if marked, err := store.MarkWritten(context.Background(), request, sent); err != nil || !marked {
 		t.Fatalf("pending reservation: marked=%v error=%v", marked, err)
 	}
-	written, ok := store.Get(context.Background(), request.GetSequenceNumber())
+	written, ok, _ := store.Get(context.Background(), request.Key())
 	if !ok || written.Owner != request.Owner || written.ID != request.ID || !written.TimeSent.Equal(request.TimeSent) || !written.WrittenAt.Equal(sent) {
 		t.Fatalf("written metadata did not survive serialization: %+v", written)
 	}
@@ -53,13 +53,13 @@ func TestCustomStoreMarkWrittenDoesNotRestoreCompletedRequest(t *testing.T) {
 			store := NewCustomStore()
 			replacement := request
 			change.change(&replacement)
-			if err := store.Set(context.Background(), replacement); err != nil {
+			if err := store.Reserve(context.Background(), replacement); err != nil {
 				t.Fatal(err)
 			}
 			if marked, err := store.MarkWritten(context.Background(), request, time.Now()); err != nil || marked {
 				t.Fatalf("replacement changed: marked=%v error=%v", marked, err)
 			}
-			stored, ok := store.Get(context.Background(), request.GetSequenceNumber())
+			stored, ok, _ := store.Get(context.Background(), replacement.Key())
 			if !ok || stored.Owner != replacement.Owner || stored.ID != replacement.ID || !stored.TimeSent.Equal(replacement.TimeSent) {
 				t.Fatal("stale write changed replacement metadata")
 			}
@@ -70,7 +70,7 @@ func TestCustomStoreMarkWrittenDoesNotRestoreCompletedRequest(t *testing.T) {
 func TestCustomStoreMarkWrittenHasOneWinner(t *testing.T) {
 	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), Owner: 23, ID: 29}
-	if err := store.Set(context.Background(), request); err != nil {
+	if err := store.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
 	var workers sync.WaitGroup

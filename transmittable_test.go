@@ -42,7 +42,7 @@ func TestTransmit(t *testing.T) {
 				OnClosed: func(state State) {
 					t.Log(state)
 				},
-			}, -1)
+			})
 		require.Nil(t, err)
 		require.NotNil(t, transmitter)
 		defer func() {
@@ -116,7 +116,7 @@ func TestTransmit(t *testing.T) {
 
 		tr.aliveState = 0
 		err = tr.Submit(nil)
-		require.NoError(t, err)
+		require.Error(t, err)
 	})
 }
 
@@ -142,7 +142,7 @@ func TestConcurrentSubmitClose(t *testing.T) {
 			OnClosed: func(state State) {
 				t.Log(state)
 			},
-		}, -1)
+		})
 	require.Nil(t, err)
 	require.NotNil(t, transmitter)
 	defer func() {
@@ -188,7 +188,7 @@ func TestSessionSurvivesEncodeFailure(t *testing.T) {
 			submitErrors := make(chan error, 2)
 			responses := make(chan pdu.PDU, 4)
 			closed := make(chan State, 4)
-			session, err := NewSession(TRXConnector(NonTLSDialer, auth), Settings{ReadTimeout: 3 * time.Second, OnSubmitError: func(_ pdu.PDU, err error) { submitErrors <- err }, OnPDU: func(p pdu.PDU, _ bool) { responses <- p }, OnClosed: func(s State) { closed <- s }}, -1)
+			session, err := NewSession(TRXConnector(NonTLSDialer, auth), Settings{ReadTimeout: 3 * time.Second, OnSubmitError: func(_ pdu.PDU, err error) { submitErrors <- err }, OnPDU: func(p pdu.PDU, _ bool) { responses <- p }, OnClosed: func(s State) { closed <- s }})
 			require.NoError(t, err)
 			defer func() { _ = session.Close() }()
 			invalid := newSubmitSM(auth.SystemID)

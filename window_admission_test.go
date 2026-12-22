@@ -25,7 +25,7 @@ func TestWindowConcurrentTCPProducersBackpressureAtWrittenCapacity(t *testing.T)
 		}
 		events <- err
 	}
-	session, err := NewSession(TRXConnector(NonTLSDialer, nextAuth()), settings, 0)
+	session, err := NewSession(TRXConnector(NonTLSDialer, nextAuth()), settings)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,8 +66,8 @@ type windowAdmissionSignalStore struct {
 	reserved chan Request
 }
 
-func (s *windowAdmissionSignalStore) Set(ctx context.Context, r Request) error {
-	err := s.DefaultStore.Set(ctx, r)
+func (s *windowAdmissionSignalStore) Reserve(ctx context.Context, r Request) error {
+	err := s.DefaultStore.Reserve(ctx, r)
 	if err == nil {
 		s.reserved <- r
 	}
@@ -109,7 +109,10 @@ func TestWindowPermitWaitCancelsAndKeepaliveBypasses(t *testing.T) {
 	second := pdu.NewSubmitSM()
 	submitted := make(chan error, 1)
 	go func() { submitted <- v.SubmitContext(ctx, second) }()
-	<-store.reserved
+	windowResponseAwait(t, func() bool { return v.Stats().WindowFull > 0 })
+	if len(store.reserved) != 0 {
+		t.Fatal("blocked producer reserved before admission")
+	}
 	// An unanswering peer holds application capacity, but both directions of
 	// enquire_link must still work while the next application producer waits.
 	enquiry := pdu.NewEnquireLink()
@@ -144,7 +147,7 @@ func TestWindowPermitWaitCancelsAndKeepaliveBypasses(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("canceled permit waiter stuck")
 	}
-	if _, ok := store.Get(context.Background(), second.GetSequenceNumber()); ok {
+	if _, ok, _ := store.Get(context.Background(), RequestKey{Owner: v.out.owner, Sequence: second.GetSequenceNumber()}); ok {
 		t.Fatal("canceled permit reservation retained")
 	}
 	_ = peer.Close()
@@ -206,7 +209,7 @@ func TestWindowResponseReleasesPermitBeforeCallbackResubmission(t *testing.T) {
 		}
 	}
 	var err error
-	session, err = NewSession(TRXConnector(NonTLSDialer, nextAuth()), settings, 0)
+	session, err = NewSession(TRXConnector(NonTLSDialer, nextAuth()), settings)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,8 +233,8 @@ type windowPermitCleanupStore struct {
 	reserved chan Request
 }
 
-func (s *windowPermitCleanupStore) Set(ctx context.Context, r Request) error {
-	err := s.DefaultStore.Set(ctx, r)
+func (s *windowPermitCleanupStore) Reserve(ctx context.Context, r Request) error {
+	err := s.DefaultStore.Reserve(ctx, r)
 	if err == nil {
 		s.reserved <- r
 	}
@@ -322,7 +325,7 @@ func TestWindowClosingReleasesFullPermitWaiter(t *testing.T) {
 	}
 	submitted := make(chan error, 1)
 	go func() { submitted <- v.SubmitContext(ctx, pdu.NewSubmitSM()) }()
-	<-store.reserved
+	windowResponseAwait(t, func() bool { return v.Stats().WindowFull > 0 })
 	closed := make(chan struct{})
 	go func() { _ = v.Close(); close(closed) }()
 	select {
@@ -348,7 +351,7 @@ func TestWindowDrainReleasesPermitDespiteDeleteError(t *testing.T) {
 	if err := out.Submit(request); err != nil {
 		t.Fatal(err)
 	}
-	reserved, _ := store.Get(context.Background(), request.GetSequenceNumber())
+	reserved, _, _ := store.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: request.GetSequenceNumber()})
 	store.failDeletes.Store(true)
 	if err := out.close(ExplicitClosing); err != nil {
 		t.Fatal(err)
@@ -410,8 +413,8 @@ type windowResponseDuringSetStore struct {
 	response func(Request)
 }
 
-func (s *windowResponseDuringSetStore) Set(ctx context.Context, r Request) error {
-	err := s.DefaultStore.Set(ctx, r)
+func (s *windowResponseDuringSetStore) Reserve(ctx context.Context, r Request) error {
+	err := s.DefaultStore.Reserve(ctx, r)
 	if err == nil && s.response != nil {
 		s.response(r)
 	}

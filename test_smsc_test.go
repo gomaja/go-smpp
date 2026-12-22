@@ -151,6 +151,7 @@ func (s *testSMSC) readBind(conn net.Conn) bool {
 		return false
 	}
 
+	resp.RegisterOptionalParam(pdu.NewFieldUint8(pdu.TagScInterfaceVersion, data.SMPP_V34))
 	resp.SystemID = testSMSCSystemID
 	return writeTestPDU(conn, resp)
 }

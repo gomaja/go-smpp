@@ -65,7 +65,7 @@ func (c *SubmitSM) Split() ([]*SubmitSM, error) { return c.SplitWithOptions(Spli
 // Rebuilt PDUs
 // have fresh sequence numbers, an independent UDH and no stale SAR tags.
 func (c *SubmitSM) SplitWithOptions(opts SplitOptions) ([]*SubmitSM, error) {
-	messages, err := c.splitMessages(&c.Message, opts)
+	messages, err := c.splitMessages(&c.Message, c.EsmClass, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func (c *SubmitSM) SplitWithOptions(opts SplitOptions) ([]*SubmitSM, error) {
 	parts := make([]*SubmitSM, len(messages))
 	for i, msg := range messages {
 		part := *c
-		part.base = c.baseForSplitPart()
+		part.base = c.baseForSplitPart(len(msg.udHeader) > 0)
 		part.Message = *msg
 		if len(msg.udHeader) > 0 {
 			part.EsmClass |= data.SM_UDH_GSM
@@ -97,10 +97,7 @@ func (c *SubmitSM) Marshal(b *ByteBuffer) {
 		c.SourceAddr.Marshal(b)
 		c.DestAddr.Marshal(b)
 		// SMPP v3.4 §5.2.12 and TS 23.040 §9.2.3.24.
-		esmClass := c.EsmClass
-		if len(c.Message.udHeader) > 0 || len(c.Message.ignoredUDH) > 0 {
-			esmClass |= data.SM_UDH_GSM
-		}
+		esmClass := c.Message.effectiveEsmClass(c.EsmClass)
 		_ = b.WriteByte(esmClass)
 		_ = b.WriteByte(c.ProtocolID)
 		_ = b.WriteByte(c.PriorityFlag)

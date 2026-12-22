@@ -328,9 +328,6 @@ func trailingResponseString(p PDU) bool {
 	return false
 }
 func normalizedErrorResponse(p PDU) bool {
-	switch p.(type) {
-	case *BindResp, *SubmitSMResp:
-		return p.GetHeader().CommandStatus != data.ESME_ROK && len(p.GetOptionalParameters()) == 0
-	}
-	return false
+	h := p.GetHeader()
+	return uint32(h.CommandID)>>31 != 0 && h.CommandStatus != data.ESME_ROK
 }

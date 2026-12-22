@@ -32,7 +32,9 @@ var (
 // ByteBuffer wraps over bytes.Buffer with additional features.
 type ByteBuffer struct {
 	*bytes.Buffer
-	err error
+	err       error
+	parsed    Header // Nonzero only for the body of a frame read by ParseFrame.
+	errorTLVs bool
 }
 
 // Err returns the first error encountered while encoding into the buffer.
@@ -55,9 +57,6 @@ func (c *ByteBuffer) setError(err error) {
 
 // NewBuffer create new buffer from preallocated buffer array.
 func NewBuffer(inp []byte) *ByteBuffer {
-	if inp == nil {
-		inp = make([]byte, 0, 512)
-	}
 	return &ByteBuffer{Buffer: bytes.NewBuffer(inp)}
 }
 
@@ -76,11 +75,10 @@ func (c *ByteBuffer) ReadN(n int) (r []byte, err error) {
 
 // ReadShort reads short from buffer.
 func (c *ByteBuffer) ReadShort() (r int16, err error) {
-	v, err := c.ReadN(SizeShort)
-	if err == nil {
-		r = int16(endianese.Uint16(v))
+	if c.Len() < SizeShort {
+		return 0, ErrBufferNotEnoughByteToRead
 	}
-	return
+	return int16(endianese.Uint16(c.Next(SizeShort))), nil
 }
 
 // WriteShort writes short to buffer.
@@ -92,11 +90,10 @@ func (c *ByteBuffer) WriteShort(v int16) {
 
 // ReadInt reads int from buffer.
 func (c *ByteBuffer) ReadInt() (r int32, err error) {
-	v, err := c.ReadN(SizeInt)
-	if err == nil {
-		r = int32(endianese.Uint32(v))
+	if c.Len() < SizeInt {
+		return 0, ErrBufferNotEnoughByteToRead
 	}
-	return
+	return int32(endianese.Uint32(c.Next(SizeInt))), nil
 }
 
 // WriteInt writes int to buffer.

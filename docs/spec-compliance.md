@@ -243,7 +243,9 @@ Session counters roll up into the server or logical client session.
 
 Bound server sessions always answer enquire_link (§4.11) and unbind (§4.2),
 echoing the request sequence number (§5.1.4). Unbind responses are written
-before closing. A repeated bind receives the matching bind response with
+before closing, including when local shutdown starts after the reader
+accepts the peer unbind (v5 §2.3.5). The peer response takes the place of
+the local unbind. A repeated bind receives the matching bind response with
 `ESME_RALYBND` (§5.1.3).
 
 Server handlers cannot override housekeeping. The default client path also
@@ -338,7 +340,17 @@ v3.4 Tables 4-1–4-30 and §§5.2.21–24. It joins `*pdu.ValidationError` valu
 with a field name, suggested command_status (§5.1.3), and an underlying cause.
 It examines supplied fields even if an error response omits its body.
 
-Transports do not call it automatically. The public constants advertise v3.3 as
+Semantic profiles enforce the effective UDHI bit, including a header set on
+the message, and reject GSM port or SAR TLVs together with UDHI (v3.4 §5.2.12,
+v5 §4.7.12). Both validation and marshalling check that the declared UDHL fits
+the short message (TS 23.040 §9.2.3.24). Semantic validation checks the
+same bound on every `message_payload` TLV when `short_message` is empty.
+For multipart messages the splitter converts port TLVs to IE 0x05 on every
+part before computing segment budgets (TS 23.040 §9.2.3.24.4). The destination
+precedes the source, with zero for an absent port. An existing port IE and
+port TLVs conflict even if the addresses match.
+
+Transports do not call `ValidateMaxima` automatically. The public constants advertise v3.3 as
 `0x33`, `ms_msg_wait_facilities` as tag `0x0030`, and the QoS time-to-live value
 as exactly four octets (§5.2.4, Table 5-7, §5.3.2.9).
 
@@ -424,11 +436,12 @@ their raw spelling with `Valid=false`. Parsing stops at the text label.
 
 ### Response bodies
 
-`BindResp.Marshal` and `SubmitSMResp.Marshal` omit error bodies when no TLVs are
-explicitly registered (§§4.1.2, 4.1.4, 4.1.6, §4.4.2). Explicit error TLVs
-retain mandatory-field framing for parsing, including diagnostic
-`additional_status_info_text` (v3.4 §5.3.2.11; v5 §4.8.4.1). Decoders accept
-header-only errors and the legacy body form.
+Failed responses omit the entire body, including TLVs (v3.4 §§4.1.2,
+4.1.4, 4.1.6, 4.4.2 and v5 §3.2.1.3). Only an explicit
+`pdu.MarshalWithErrorTLVs` call preserves diagnostics such as
+`additional_status_info_text` (v5 §4.8.4.1) with mandatory-field framing.
+The server advertises v3.4 even if a later version is requested.
+Decoders accept header-only errors and the legacy body form.
 
 Every response accepts an omitted body, with empty fields, on success or
 failure. Body omission on failure follows SMPP v5 §3.2.1.3; successful omission
@@ -439,9 +452,6 @@ BindResp, SubmitSMResp, DataSMResp and DeliverSMResp also accept a final
 unterminated system_id/message_id up to the frame end. This is an
 interoperability tolerance; the specification still requires NUL. After a NUL,
 remaining bytes must form valid TLVs.
-
-Nonzero-status bind/submit responses without TLVs normalize to a header-only
-response on marshal.
 
 ## Request window
 
@@ -479,7 +489,12 @@ MarkWritten. Reservation alone does not authorize correlation: the local ledger
 marks transmission immediately before transport writing; an unsolicited response
 to a producer still waiting for admission is unexpected and cannot remove its
 reservation. WrittenAt is zero until a successful transport write, excludes
-pending writes from expiry, and supplies the expiry age.
+pending writes from expiry, and supplies the expiry age. When expiry wins
+for a transmitted request, the ledger transfers its sequence to the bounded
+late-reply table under the same lock (§5.1.4). Every admitted request
+already has space for this transfer. New requests fail with
+`ErrSequenceExhausted` at capacity. A retained sequence becomes reusable
+only after a matching response or a change of connection generation.
 
 Capacity counts written, unanswered application requests; pending reservations
 and tracked enquire_link do not consume the limit.
@@ -564,7 +579,12 @@ past unavailable rows.
 
 Finally closed owners retained in the store's local registry supply a shared
 cleanup hint for periodic recovery, including when expiry is disabled and there
-are no submissions or own-lineage hints.
+are no submissions or own-lineage hints. A per-store index contains only
+retired generations with unresolved identities. A separate set tracks
+finally closed lineages, so the periodic hint check takes constant time
+even on a shared store. Recovery enumerates only eligible lineages.
+After all rebind and cleanup workers finish, private in-memory stores and their index entries are released.
+Caller-supplied stores remain eligible for recovery.
 
 A joined helper performs recovery away from the writer and invokes
 OnClosePduRequest only when conditional deletion wins and the local ledger still
@@ -637,9 +657,14 @@ queued PDUs discarded at shutdown reach that callback with
 
 ## Shutdown contract
 
-Explicit Close attempts unbind before dropping the transport (v3.4 §4.2; v5
-§§2.3.5–2.3.6). The attempt uses a 50-millisecond write deadline and skips an
-active writer, a partial write, or a permanent transport error, then interrupts
+Raw unbind is rejected by general request and submission APIs (v3.4 §4.2,
+v5 §§2.3.5–2.3.6). The reader completes accepted replies in order outside
+application queue and byte limits. Client Close waits for the current callback
+and bounded response write before attempting unbind. A peer unbind likewise
+follows the previous acknowledgement. Session.Abort interrupts a drain.
+
+Client Close uses a 50-millisecond unbind deadline and skips an
+active application writer, a partial write, or a permanent transport error, then interrupts
 I/O and joins workers. An encoding error leaves the transport intact and still
 permits this graceful unbind.
 
@@ -709,15 +734,17 @@ positive timeout must exceed Keepalive.Interval. WriteTimeout follows the
 cleared before bound I/O starts.
 
 All synchronous server replies use a bounded write deadline, including
-fallbacks. A zero write timeout selects the account or server unbind
-timeout, then 30 seconds. Peer unbind stops admission and queued writes
+fallbacks. A zero write timeout selects 30 seconds for application replies.
+For decode errors and peer unbind the account or server unbind timeout
+precedes that fallback. Peer unbind stops admission and queued writes
 before the synchronous unbind_resp (§4.2). The first terminal cause wins.
 The server removes the handle from routing and resolves native waiters
 before closing its durable `Done()`. After worker and slot cleanup it calls
 `OnSessionClosed` once per published session in account, server and hook
 order. Unpublished sessions have neither lifecycle notification.
 
-`CloseSession` and `ServerSession.Close` attempt bounded unbind. Server
+`CloseSession` and `ServerSession.Close` stop admission and let a dispatched
+handler finish its response write before the unbind timer starts. Server
 `Shutdown(ctx)` stops acceptance and initiates concurrent drains. Expiry
 aborts transports and lets the caller return while callbacks finish.
 

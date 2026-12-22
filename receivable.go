@@ -3,7 +3,7 @@ package gosmpp
 import (
 	"context"
 	"errors"
-	"io"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,7 +12,50 @@ import (
 	"github.com/gomaja/go-smpp/pdu"
 )
 
+// The sole reader owns at most one reply, independently of application
+// queue capacity. Seal admission before waiting for a dispatched callback
+// and its bounded write. No callback or I/O runs with the gate locked.
+type replyGate struct {
+	mu             sync.Mutex
+	active, sealed bool
+	drained        chan struct{}
+}
+
+func (g *replyGate) begin() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.sealed {
+		return false
+	}
+	g.active = true
+	return true
+}
+
+func (g *replyGate) finish() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.active = false
+	if g.drained != nil {
+		close(g.drained)
+	}
+}
+
+// seal returns nil when no reply is in progress.
+func (g *replyGate) seal() <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.sealed = true
+	if !g.active {
+		return nil
+	}
+	if g.drained == nil {
+		g.drained = make(chan struct{})
+	}
+	return g.drained
+}
+
 type receivable struct {
+	replies        replyGate
 	startGate      <-chan struct{}
 	maxPDUSize     int
 	onTerminal     func(error) bool
@@ -42,6 +85,7 @@ func newReceivable(conn *Connection, settings Settings, store RequestStore) *rec
 	}
 	r := &receivable{settings: settings, conn: conn, started: make(chan struct{}), done: make(chan struct{}), requestStore: store}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
+	r.settings.response = r.writeEncodedResponse
 	return r
 }
 
@@ -101,23 +145,6 @@ func (t *receivable) receivingError(err error) {
 	}
 }
 
-// frameReader retains the header even when Parse returns a framing error.
-// It observes bytes actually read; it never reads ahead of the parser.
-type frameReader struct {
-	io.Reader
-	header   [16]byte
-	n, total int
-}
-
-func (r *frameReader) Read(b []byte) (int, error) {
-	n, err := r.Reader.Read(b)
-	r.total += n
-	if r.n < len(r.header) {
-		r.n += copy(r.header[r.n:], b[:n])
-	}
-	return n, err
-}
-
 func (t *receivable) loop() {
 	if t.startGate != nil {
 		select {
@@ -134,23 +161,21 @@ func (t *receivable) loop() {
 			err = t.conn.SetReadDeadline(time.Time{})
 		}
 		start := time.Now()
-		frame := &frameReader{Reader: t.conn}
+		var header pdu.Header
+		var n int
 		var p pdu.PDU
 		if err == nil {
-			p, err = pdu.ParseWithLimit(frame, t.maxPDUSize)
+			p, header, n, err = pdu.ParseFrame(t.conn, t.maxPDUSize)
 		}
 		at := time.Now()
 		m := t.settings.metrics
-		m.BytesReceived.Add(int64(frame.total))
-		if frame.total > 0 && t.out != nil {
+		m.BytesReceived.Add(int64(n))
+		if n > 0 && t.out != nil {
 			t.out.activity.Store(t.out.now().UnixNano())
 		}
-		event := PDUEvent{SessionID: SessionID(t.owner), Direction: DirectionInbound, Bytes: frame.total, IOTime: at.Sub(start), Err: err}
-		if frame.n == 16 {
-			h := pdu.ParseHeader(frame.header)
-			event.CommandID = h.CommandID
-			event.Sequence = h.SequenceNumber
-			event.Status = h.CommandStatus
+		event := PDUEvent{
+			SessionID: SessionID(t.owner), Direction: DirectionInbound, Bytes: n, IOTime: at.Sub(start), Err: err,
+			CommandID: header.CommandID, Sequence: header.SequenceNumber, Status: header.CommandStatus,
 		}
 		if p != nil {
 			m.PDUsReceived.Add(1)
@@ -183,8 +208,13 @@ func (t *receivable) loop() {
 				if decoded.Status != data.ESME_RINVCMDID && uint32(decoded.Header.CommandID)&0x80000000 != 0 {
 					_, event.RTT = t.correlate(decodedResponsePDU(decoded), decoded.Header.SequenceNumber, err, at)
 				} else {
+					if !t.replies.begin() {
+						return
+					}
 					response := decodeErrorResponse(decoded)
-					if !t.writeResponse(response, false) {
+					ok := t.writeResponse(response, false)
+					t.replies.finish()
+					if !ok {
 						return
 					}
 				}
@@ -193,21 +223,21 @@ func (t *receivable) loop() {
 				continue
 			}
 			m.TransportErrors.Add(1)
-			if errors.Is(err, pdu.ErrInvalidCommandLength) || (errors.Is(err, pdu.ErrIncompletePDU) && frame.n > 0) {
+			if errors.Is(err, pdu.ErrInvalidCommandLength) || (errors.Is(err, pdu.ErrIncompletePDU) && n > 0) {
 				// SMPP v3.4 §4.3: nack corrupt framing before disconnecting.
 				nack := pdu.NewGenericNack()
 				nack.SetCommandStatus(data.ESME_RINVCMDLEN)
-				var sequence int32
-				if frame.n == len(frame.header) {
-					sequence = pdu.ParseHeader(frame.header).SequenceNumber
-				}
-				nack.SetSequenceNumber(sequence)
+				nack.SetSequenceNumber(header.SequenceNumber)
 				_ = t.writeResponse(nack, true)
 			}
 			t.closing(InvalidStreaming)
 			return
 		}
 		if atomic.LoadInt32(&t.aliveState) != Alive {
+			return
+		}
+		request := uint32(p.GetHeader().CommandID)>>31 == 0
+		if request && !t.replies.begin() {
 			return
 		}
 		if _, unbind := p.(*pdu.Unbind); unbind {
@@ -218,7 +248,7 @@ func (t *receivable) loop() {
 				t.out.halt(ErrPeerUnbind)
 			}
 		}
-		if uint32(p.GetHeader().CommandID)>>31 != 0 {
+		if !request {
 			consumed, rtt := t.correlate(p, p.GetSequenceNumber(), nil, at)
 			event.RTT = rtt
 
@@ -240,6 +270,9 @@ func (t *receivable) loop() {
 			closing = t.handleAllPdu(p)
 		} else {
 			closing = t.handleOrClose(p)
+		}
+		if request {
+			t.replies.finish()
 		}
 		if closing {
 			if _, ok := p.(*pdu.Unbind); ok {
@@ -289,7 +322,7 @@ func (t *receivable) writeResponse(p pdu.PDU, final bool) bool {
 	if p == nil {
 		return true
 	}
-	frame, err := encodeFrame(p)
+	frame, err := t.conn.encodeFrame(p)
 	if err != nil {
 		if t.settings.OnSubmitError != nil {
 			t.settings.OnSubmitError(p, err)
@@ -299,7 +332,10 @@ func (t *receivable) writeResponse(p pdu.PDU, final bool) bool {
 	return t.writeEncodedResponse(p, frame, final)
 }
 func (t *receivable) writeEncodedResponse(p pdu.PDU, frame []byte, final bool) bool {
-	timeout := t.settings.WriteTimeout
+	if t.conn == nil {
+		return false
+	}
+	timeout, _ := t.settings.writeLimit()
 	if timeout <= 0 {
 		timeout = DefaultBindTimeout
 	}
@@ -327,17 +363,42 @@ func (t *receivable) writeEncodedResponse(p pdu.PDU, frame []byte, final bool) b
 	return true
 }
 
+// A custom PDU's Marshal can disagree with GetHeader. Require exactly one
+// response on the wire (SMPP v3.4 §§5.1.1–2, v5 §§3.2.1.1–2).
+func validResponseFrame(frame []byte) bool {
+	if len(frame) < data.PDU_HEADER_SIZE {
+		return false
+	}
+	h := pdu.ParseHeader([data.PDU_HEADER_SIZE]byte(frame))
+	return int(h.CommandLength) == len(frame) && uint32(h.CommandID)&0x80000000 != 0
+}
+
 func (t *receivable) respond(request, p pdu.PDU, closing bool) bool {
 	if closing && t.out != nil {
 		t.out.halt(ErrConnectionClosing)
 	}
-	if p == nil {
+	if isNil(p) {
 		return true
 	}
 	var frame []byte
-	err := t.conn.validateOptionalParameters(p)
+	var err error
+	// SMPP v3.4 §4.2 and v5 §2.3.5. Only Close initiates unbind.
+	id := p.GetHeader().CommandID
+	switch {
+	case id == data.UNBIND:
+		err = ErrUnbindRequiresClose
+	case uint32(id)&0x80000000 == 0:
+		// SMPP v3.4 §§5.1.2, 5.1.4. Only outbound admission reserves
+		// request sequences and checks for outstanding or late replies.
+		err = fmt.Errorf("%w: reply callback must return a response or nil", pdu.ErrInvalidPDU)
+	default:
+		err = t.conn.validateOptionalParameters(p)
+	}
 	if err == nil {
-		frame, err = encodeFrame(p)
+		frame, err = t.conn.encodeFrame(p)
+		if err == nil && !validResponseFrame(frame) {
+			err = fmt.Errorf("%w: expected a single encoded response", pdu.ErrInvalidPDU)
+		}
 		if err != nil {
 			t.settings.metrics.EncodeErrors.Add(1)
 		}
@@ -348,7 +409,7 @@ func (t *receivable) respond(request, p pdu.PDU, closing bool) bool {
 			invokeCallback(&t.callbacks, func() { t.settings.OnSubmitError(p, err) })
 		}
 		// SMPP v3.4 §§2.8, 5.1.3 and v5 §3.2.1.3: an application
-		// response that cannot be encoded still needs an error reply. Preserve
+		// response that cannot be sent still needs an error reply. Preserve
 		// the request sequence and the callback's close-after-response choice.
 		if request != nil && request.CanResponse() {
 			fallback := request.GetResponse()
@@ -358,19 +419,9 @@ func (t *receivable) respond(request, p pdu.PDU, closing bool) bool {
 		}
 		return true
 	}
-	if closing && t.conn != nil {
-		return t.writeEncodedResponse(p, frame, true)
-	}
-	if t.out != nil {
-		if _, err := t.out.submit(context.Background(), p, submitChecked, nil, frame); err != nil {
-			t.out.submitError(p, err)
-		}
-		return true
-	}
-	if t.settings.response != nil {
-		t.settings.response(p)
-	}
-	return true
+	// SMPP v3.4 §§2.8, 4.2, 4.11. The reader completes replies in
+	// receive order, including before a pipelined peer unbind.
+	return t.settings.response != nil && t.settings.response(p, frame, closing)
 }
 
 func (t *receivable) completeResponse(p pdu.PDU, sequence int32, decodeErr error) {
@@ -477,21 +528,9 @@ func (t *receivable) handleOrClose(p pdu.PDU) (closing bool) {
 	if p == nil {
 		return false
 	}
-	switch p.(type) {
-	case *pdu.EnquireLink:
-		t.respond(p, p.GetResponse(), false)
-		t.notifyPDU(p, true)
-	case *pdu.Unbind:
-		t.respond(p, p.GetResponse(), true)
-		t.notifyPDU(p, true)
-		closing = true
-	default:
-		responded := p.CanResponse()
-		if responded {
-			t.respond(p, p.GetResponse(), false)
-		}
-		t.notifyPDU(p, responded)
-	}
+	_, closing = p.(*pdu.Unbind)
+	responded := p.CanResponse() && t.respond(p, p.GetResponse(), closing)
+	t.notifyPDU(p, responded)
 	return closing
 }
 func (t *receivable) notifyPDU(p pdu.PDU, responded bool) {

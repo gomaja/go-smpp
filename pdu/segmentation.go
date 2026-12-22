@@ -63,7 +63,7 @@ func (c *ShortMessage) ShouldSplit() bool {
 // PlanSegments performs the same boundary checks as SplitWithOptions without
 // changing the message or drawing a reference.
 func (c *ShortMessage) PlanSegments(opts SplitOptions) (SegmentPlan, error) {
-	prepared, err := c.prepareSegments(opts)
+	prepared, err := c.prepareSegments(opts, c.udHeader)
 	if err != nil {
 		return SegmentPlan{}, err
 	}
@@ -84,7 +84,13 @@ func (c *ShortMessage) Split() ([]*ShortMessage, error) {
 // Rebuilding leaves the source unchanged, even if replacing multiple staged
 // concatenation IEs reduces the result to one part.
 func (c *ShortMessage) SplitWithOptions(opts SplitOptions) ([]*ShortMessage, error) {
-	p, err := c.prepareSegments(opts)
+	return c.splitWithHeader(opts, c.udHeader)
+}
+
+// Keep the source header for decoding packed data. Only the output
+// layouts use the additional IEs when computing capacity and fill bits.
+func (c *ShortMessage) splitWithHeader(opts SplitOptions, staged UDH) ([]*ShortMessage, error) {
+	p, err := c.prepareSegments(opts, staged)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +197,7 @@ func segmentationAlphabet(enc data.Encoding) tpdu.Alphabet {
 	return tpdu.Alpha8Bit
 }
 
-func (c *ShortMessage) prepareSegments(opts SplitOptions) (preparedSegments, error) {
+func (c *ShortMessage) prepareSegments(opts SplitOptions, staged UDH) (preparedSegments, error) {
 	var p preparedSegments
 	if c.ignoredUDH != nil {
 		return p, fmt.Errorf("clear or replace the ignored UDH with SetUDH before splitting")
@@ -226,7 +232,7 @@ func (c *ShortMessage) prepareSegments(opts SplitOptions) (preparedSegments, err
 		p.chunks = [][]byte{payload}
 		return p, nil
 	}
-	if err := p.layouts(c.udHeader, opts.ReferenceWidth, alpha); err != nil {
+	if err := p.layouts(staged, opts.ReferenceWidth, alpha); err != nil {
 		return p, err
 	}
 	if err := p.splitPayload(c, payload, alpha); err != nil {
@@ -432,9 +438,57 @@ func splitPackedSeptets(septets []byte, first, next segmentLayout) ([][]byte, er
 	return parts, nil
 }
 
+// SMPP v3.4 §5.2.12 and v5 §4.7.12 forbid port TLVs with UDHI.
+// TS 23.040 §9.2.3.24.4 puts the destination before the originator
+// on every segment. Both TLVs already use network byte order.
+func (c *base) splitHeader(message *ShortMessage, esm byte) (UDH, error) {
+	header := message.udHeader
+	var dst, src []byte
+	for _, field := range c.OptionalParameters {
+		var port *[]byte
+		switch field.Tag {
+		case TagDestinationPort:
+			port = &dst
+		case TagSourcePort:
+			port = &src
+		default:
+			continue
+		}
+		if len(field.Data) != 2 || *port != nil {
+			return nil, fmt.Errorf("invalid or duplicate %s", fixedTLVs[field.Tag].name)
+		}
+		*port = field.Data
+	}
+	if dst == nil && src == nil {
+		return header, nil
+	}
+	if !message.ShouldSplit() {
+		if message.effectiveEsmClass(esm)&data.SM_UDH_GSM != 0 {
+			return nil, errors.New("port TLVs conflict with declared UDH")
+		}
+		return header, nil
+	}
+	if len(header) == 0 && esm&data.SM_UDH_GSM != 0 {
+		return nil, errors.New("stage the declared UDH before converting port TLVs")
+	}
+	for _, ie := range header {
+		if ie.ID == tpdu.IEIPort8Bit || ie.ID == tpdu.IEIPort16Bit {
+			return nil, errors.New("port TLVs conflict with UDH port addressing")
+		}
+	}
+	ports := make([]byte, 4)
+	copy(ports, dst)
+	copy(ports[2:], src)
+	return append(header[:len(header):len(header)], InfoElement{ID: tpdu.IEIPort16Bit, Data: ports}), nil
+}
+
 // SMPP v3.4 §§4.4.1, 4.6.1, 5.3.2.32 prohibit sending both payload forms.
 // Check before allocating a reference. A payload-only PDU needs no rebuilding.
-func (c *base) splitMessages(message *ShortMessage, opts SplitOptions) ([]*ShortMessage, error) {
+func (c *base) splitMessages(message *ShortMessage, esm byte, opts SplitOptions) ([]*ShortMessage, error) {
+	header, err := c.splitHeader(message, esm)
+	if err != nil {
+		return nil, err
+	}
 	_, present := c.GetOptionalParam(TagMessagePayload)
 	if present && message.ignoredUDH == nil && (len(message.messageData) > 0 || len(message.udHeader) > 0) {
 		if opts.PayloadPolicy == PayloadReject {
@@ -449,10 +503,10 @@ func (c *base) splitMessages(message *ShortMessage, opts SplitOptions) ([]*Short
 			message = &detached
 		}
 	}
-	return message.SplitWithOptions(opts)
+	return message.splitWithHeader(opts, header)
 }
 
-func (c *base) baseForSplitPart() base {
+func (c *base) baseForSplitPart(udhi bool) base {
 	b := newBase()
 	if b.SequenceNumber == c.SequenceNumber {
 		b.AssignSequenceNumber()
@@ -460,6 +514,10 @@ func (c *base) baseForSplitPart() base {
 	b.CommandID, b.CommandStatus = c.CommandID, c.CommandStatus
 	for _, field := range c.OptionalParameters {
 		switch field.Tag {
+		case TagSourcePort, TagDestinationPort:
+			if udhi {
+				continue
+			}
 		case TagSarMsgRefNum, TagSarTotalSegments, TagSarSegmentSeqnum, TagMessagePayload:
 			continue
 		}

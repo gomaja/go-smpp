@@ -155,7 +155,7 @@ func TestBindResponseRoundTrip(t *testing.T) {
 		})
 
 		b := NewBuffer(nil)
-		v.Marshal(b)
+		MarshalWithErrorTLVs(v, b)
 
 		p, err := Parse(bytes.NewReader(b.Bytes()))
 		require.NoError(t, err)

@@ -49,11 +49,6 @@ func newTransceivable(conn *Connection, settings Settings, store RequestStore) *
 	t.out.callbacks.parent = &t.callbacks
 	inbound := settings
 	inbound.OnClosed = nil
-	inbound.response = func(p pdu.PDU) {
-		if err := t.Submit(p); err != nil {
-			t.out.submitError(p, err)
-		}
-	}
 	t.in = newReceivable(conn, inbound, store)
 	t.in.callbacks.parent = &t.callbacks
 	t.in.owner = t.out.owner
@@ -85,7 +80,8 @@ func (t *transceivable) start() {
 func (t *transceivable) awaitStarted()    { t.start(); <-t.started }
 func (t *transceivable) SystemID() string { return t.conn.systemID }
 
-// Close interrupts I/O and stops accepting submissions. Outside a callback it
+// Close stops admission, drains the current inbound reply and interrupts
+// remaining I/O. Outside a callback it
 // waits for all workers and callbacks, including an already-started shutdown.
 // Inside this instance's callback, or when joining would complete a callback wait
 // cycle between instances, it only initiates shutdown. The calling callback must
@@ -191,7 +187,10 @@ func (t *transceivable) expireRequests() {
 				continue
 			}
 		}
-		removed, err := t.out.deleteRequestContext(ctx, request)
+		removed, err := t.requestStore.Delete(ctx, request)
+		if err == nil {
+			removed = settleReservation(request, removed, owned && !abandoned) && removed
+		}
 		cancel()
 		if err != nil {
 			if t.ctx.Err() != nil {
@@ -245,15 +244,16 @@ func (t *transceivable) stop(state State) {
 		atomic.StoreInt32(&t.aliveState, Closed)
 		t.settings.metrics.ActiveSessions.Store(0)
 		t.cancel()
-		// Mark both directions stopped before interrupting the socket, so an
-		// intentional shutdown cannot be mistaken for a fresh receive failure.
-		t.out.stop(StoppingProcessOnly)
-		t.in.stop(StoppingProcessOnly)
+		var drained <-chan struct{}
 		if state == ExplicitClosing {
-			t.conn.tryUnbind(t.out.nextSequence)
+			drained = t.in.replies.seal()
 		}
-		// Closing the socket must precede every join, including a blocked writer.
-		t.closeErr = t.conn.Close()
+		// Reject new submissions and wake waiters immediately. A dispatched
+		// handler may itself call Close, so only the join worker may wait.
+		t.out.halt(t.out.terminalError())
+		if drained == nil {
+			t.closeTransport(state)
+		}
 		go func() {
 			defer close(t.done)
 			defer func() {
@@ -262,6 +262,10 @@ func (t *transceivable) stop(state State) {
 				}
 			}()
 			defer registerCallbackWorker(&t.callbacks)()
+			if drained != nil {
+				<-drained
+				t.closeTransport(state)
+			}
 			t.awaitStarted()
 			<-t.out.done
 			<-t.in.done
@@ -272,6 +276,18 @@ func (t *transceivable) stop(state State) {
 		}()
 	})
 }
+
+// Interrupt application writes only after the reader relinquishes its reply.
+// Transport failures bypass the drain and always interrupt both workers.
+func (t *transceivable) closeTransport(state State) {
+	t.out.stop(StoppingProcessOnly)
+	t.in.stop(StoppingProcessOnly)
+	if state == ExplicitClosing && !errors.Is(t.out.terminalError(), ErrPeerUnbind) {
+		t.conn.tryUnbind(t.out.nextSequence)
+	}
+	t.closeErr = t.conn.Close()
+}
+
 func (t *transceivable) closing(state State) error {
 	t.stop(state)
 	if !joinCallbackScope(&t.callbacks, t.done) {

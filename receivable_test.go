@@ -217,8 +217,9 @@ func TestReceivableHandleOrCloseReportsAutoRespondedPDU(t *testing.T) {
 	)
 	r := &receivable{
 		settings: Settings{
-			response: func(p pdu.PDU) {
+			response: func(p pdu.PDU, _ []byte, _ bool) bool {
 				gotResponse = p
+				return true
 			},
 			OnPDU: func(p pdu.PDU, responded bool) {
 				gotPDU = p

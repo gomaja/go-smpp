@@ -56,8 +56,8 @@ type Settings struct {
 
 	// OnPDU handles received PDU from SMSC.
 	//
-	// `Responded` flag indicates this pdu is responded automatically,
-	// no manual respond needed.
+	// Responded is true only after a successful automatic response write.
+	// Replies use a bounded reader-owned write outside the application queue.
 	//
 	// OnAllPDU takes precedence. With window tracking, this handles requests
 	// when OnReceivedPduRequest is nil; responses use the window callbacks.
@@ -102,7 +102,7 @@ type Settings struct {
 	// SMPP Bind Window tracking feature config
 	*WindowedRequestTracking
 
-	response func(pdu.PDU)
+	response func(pdu.PDU, []byte, bool) bool
 }
 
 // WindowedRequestTracking settings for TX (transmitter) and TRX (transceiver) request store.

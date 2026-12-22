@@ -119,7 +119,7 @@ func main() {
 | `WriteTimeout` | Bounds transport writes; see [write deadlines](#write-deadlines). |
 | `Keepalive.Interval` | Zero disables automatic keepalives. |
 | `SubmitQueueSize` | Defaults to 64 frames. |
-| `MaxPendingBytes` | Bounds encoded frames waiting for or undergoing transport I/O. Zero disables the limit. |
+| `MaxPendingBytes` | Bounds queued and active application writes. Protocol replies have independent capacity. Zero disables the limit. |
 | `MaxInFlightRequests` | Native request capacity without a store. Zero uses the cleanup limit, normally 1024. |
 | `MaxUnresolvedRequests` | Defaults to 1024 retained cleanup identities. |
 | `ReadBufferSize` | Defaults to 16 KiB, allocated on first read. |
@@ -147,11 +147,18 @@ The default sequence mode preserves positive request sequences. Use
 `SequenceAlwaysAssign` to assign every outgoing request from the connection's
 allocator, or `NextSequence()` to allocate for an external waiter. Response
 constructors and parsing leave the standalone request counter unchanged.
-Without a store, asynchronous requests reserve their sequences until a matching
-reply arrives or the generation closes. To bound memory, the oldest pending
-sequence is released when the next write exceeds the larger of 4,096 entries
-and four times the in-flight limit. Avoid reusing sequences while late replies
-are possible.
+Asynchronous requests without a store and transmitted requests that expire
+or are cancelled keep their sequence until a matching reply arrives or the
+connection generation ends. Expiry frees the window slot immediately.
+A windowed late reply goes to `OnUnexpectedPduResponse`.
+
+Each connection reserves room for every admitted request, including queued
+writes. The limit is the larger of 4,096 and four times the in-flight limit.
+At capacity, new requests fail with `ErrSequenceExhausted`. An explicit
+collision returns `ErrSequenceInUse`. Wait for replies to free capacity or
+establish a new connection. No outstanding sequence is evicted to make room.
+A missed keepalive probe also needs a reservation. If none is available,
+the connection closes with `ErrSequenceExhausted`.
 
 `SessionInfo()` includes the connection ID and negotiated capabilities.
 `Stats()` and `Settings.Observability` expose counters and metadata-only events.
@@ -164,20 +171,28 @@ reports the bind type and connection addresses.
 
 #### Write deadlines
 
-On clients, a positive `WriteTimeout` bounds transport writes. Zero leaves
-ordinary writes without a deadline; protocol error and close-path responses use
-a 30-second fallback. Explicit client shutdown attempts unbind with a
-50-millisecond deadline regardless of `WriteTimeout`.
+On clients, a positive `WriteTimeout` bounds transport writes. Protocol replies
+use a 30-second fallback when it is zero. When automatic probes are enabled
+and either `MaxMissed` or `ResponseLimit` is positive, client writes and server
+application and probe writes also have a transport stall limit. It uses
+`ResponseLimit`, defaulting to `Interval`. The shorter positive deadline wins.
+Otherwise, zero leaves ordinary writes without a deadline. Explicit client
+shutdown attempts unbind with a 50-millisecond deadline regardless of
+`WriteTimeout`.
 
 On servers, configure `WriteTimeout` to bound application writes. Synchronous
 replies, including error fallbacks and `unbind_resp`, always have a deadline.
-They use a positive account write timeout, then the account or server
-`UnbindTimeout`, then `DefaultBindTimeout` (30 seconds). Locally initiated
-unbind uses `UnbindTimeout`, defaulting to 50 milliseconds.
+Application acknowledgements use a positive account write timeout or
+`DefaultBindTimeout` (30 seconds). For decoding errors and peer unbind,
+a configured account or server `UnbindTimeout` precedes that fallback.
+Locally initiated unbind uses `UnbindTimeout`, defaulting to 50 milliseconds.
 
 ### Callbacks
 
-`OnPDU` observes received PDUs and reports whether a reply was automatic.
+`OnPDU` receives `responded=true` only after a successful automatic write.
+The reader writes replies in order, independently of the application queue
+and its byte limit. A slow peer can delay the next callback until the write
+completes or times out.
 `OnAllPDU` takes precedence over `OnPDU` and returns a manual reply and
 `closeBind` decision. With window tracking, response callbacks are separate;
 inbound requests use `OnReceivedPduRequest`, or these handlers and the default
@@ -196,10 +211,15 @@ rejected submissions return their error directly without invoking
 
 ### Close and the callback contract
 
-`Session.Close()` rejects further submissions, interrupts transport I/O, stops
-rebinding, and waits for every session worker and callback, including
-`OnClosed`. On explicit shutdown it first attempts an unbind (SMPP v3.4 §4.2),
-with a 50-millisecond write deadline. It skips unbind when a write is active or
+`Session.Close()` stops rebinding, rejects further submissions and lets an
+accepted inbound request finish its callback and bounded reply write.
+It then attempts unbind (SMPP v3.4 §4.2) with a 50-millisecond write deadline.
+A pipelined peer unbind also follows the preceding acknowledgement.
+Use `Session.Abort()` to interrupt the transport immediately, including
+during a drain. Both calls join workers and callbacks, including `OnClosed`.
+Raw unbind through submission and request APIs returns `ErrUnbindRequiresClose`.
+
+Close skips unbind when an application write is still active or
 an earlier write left a partial frame or a permanent transport error, then
 proceeds with shutdown.
 
@@ -360,7 +380,14 @@ rejected command ID.
 #### Capacity and enquire_link
 
 `SubmitContext` acquires byte and window capacity before reserving
-a request under its own store-access budget. The pre-write capacity check uses a separate budget; marking a
+a request under its own store-access budget. Keep the context live until
+transmission starts. A cancellation or deadline before admission returns
+directly. After admission the writer rechecks the context immediately before
+transmission, releases a cancelled request and reports its context error to
+`OnSubmitError`. The same rule applies to context-bound server submissions
+through `OnError`. Cancellation cannot recall bytes already in flight.
+
+The pre-write capacity check uses a separate budget. Marking a
 successful write gets a fresh budget after transport I/O. A permit covers both queued and written work until completion.
 `GetWindowSize` reports only written, unanswered application requests.
 Asynchronous application enquire_link bypasses the permit limit and remains
@@ -371,9 +398,14 @@ asynchronous application enquiry. Housekeeping uses one separate probe
 and consumes its matching reply internally. `Keepalive.IdleOnly` suppresses
 probes after recent traffic. Set `ResponseLimit` and `MaxMissed` to close a
 connection after consecutive missed probes. A zero response limit uses the
-interval. A zero miss limit disables timeout closure.
+interval. A zero miss limit disables closure for missing replies. The transport stall
+limit above still applies when a response limit is configured.
 
 #### Recovery
+
+After final shutdown the session releases its private in-memory store and all
+remaining owner records. Stores passed to `WithRequestStore`, including a
+caller-provided `DefaultStore`, retain unresolved identities for recovery.
 
 A live connection may expire reservations left by a dead generation of the same
 session. Failed cleanup and a full window trigger asynchronous recovery;
@@ -807,9 +839,10 @@ with live sessions.
 Routing uses round robin in publication order. A server or account
 `SessionSelector` runs outside the lock on detached candidates. The chosen
 session must still belong to the account and remain eligible. Deliveries,
-data_sm and alert_notification need RX/TRX. Enquiries and unbind allow any
-bound role. Outbind is invalid on a bound session. Missing eligible sessions
-return `ErrNoLiveSession`. An older peer cannot receive optional parameters.
+data_sm and alert_notification need RX/TRX. Enquiries allow any bound role.
+Session selection and submission reject raw unbind with `ErrUnbindRequiresClose`.
+Use `Close()` to initiate unbind. Outbind is invalid on a bound session.
+Missing eligible sessions return `ErrNoLiveSession`. An older peer cannot receive optional parameters.
 Submission returns `*UnsupportedOptionalParametersError` without stripping.
 Handler replies to older peers are stripped with an `OnError` diagnostic.
 
@@ -857,7 +890,9 @@ disallowed responses are dropped.
 
 ### Shutdown
 
-`session.Close()` and `CloseSession(id)` initiate bounded unbind.
+`ServerSession.Close()` and `CloseSession(id)` stop admission and wait for an
+already dispatched handler and its response write before starting the bounded
+unbind. A handler that initiates shutdown must return to finish the drain.
 `Shutdown(ctx)` closes the listener, aborts handshakes and drains published
 sessions concurrently. Context expiry interrupts remaining transports.
 `Stop()` aborts immediately and joins cleanup. A stopped server cannot restart.
@@ -873,6 +908,19 @@ the [callback contract](#close-and-the-callback-contract).
 ## PDUs and codings
 
 ### Receive and send policy
+
+Failed responses default to the 16-byte header on both v3.4 and v5
+(SMPP v5 §3.2.1.3). If the peer explicitly accepts extended diagnostics,
+use `pdu.MarshalWithErrorTLVs` to encode the response with its TLVs.
+
+For GSM, `Validate` rejects UDHI together with SAR or port TLVs. It checks
+the declared header length in both `short_message` and `message_payload`.
+When segmenting, `SubmitSM.Split` and `DeliverSM.Split` move port TLVs into
+a 16-bit application port IE on every part (TS 23.040 §9.2.3.24.4).
+A missing port becomes zero. A conflicting port IE is an error. With an
+8-bit concatenation reference and no other IEs, each part holds 146 GSM
+septets. `ShortMessage.PlanSegments` sees only the staged header, so include
+the port IE when planning a part count separately.
 
 A transit SMSC can parse and forward representable fields, including overlong
 peer values, unknown TLVs and duplicates. Marshal rejects embedded NUL in a
@@ -928,9 +976,10 @@ responses are described in the request-window contract above.
 See the [encoding error contract](docs/spec-compliance.md#encodeerror) for
 `ByteBuffer.Err()`, `pdu.ErrEncode` and transport `*pdu.EncodeError` handling.
 
-An unencodable client handler response reaches `OnSubmitError` and is replaced
-with a matching, header-only `ESME_RSYSERR` response using the request sequence;
-the handler's `closeBind` decision still applies. Malformed alert_notification
+A raw unbind returned by a client handler triggers `ErrUnbindRequiresClose`.
+Like an unencodable response, it reaches `OnSubmitError` and is replaced
+with a matching, header-only `ESME_RSYSERR` response using the request sequence.
+The handler's `closeBind` decision still applies. Malformed alert_notification
 body fields are reported without a reply, since that command has no response
 (v3.4 §2.8).
 

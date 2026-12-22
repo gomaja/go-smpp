@@ -83,7 +83,7 @@ func (c *Connection) WritePDU(p pdu.PDU) (int, error) {
 // finished. Otherwise a waiting response could extend an active delivery's
 // deadline, or spend its own timeout waiting for the writer lock.
 func (c *Connection) writePDUWithTimeout(p pdu.PDU, timeout time.Duration) (int, error) {
-	frame, err := encodeFrame(p)
+	frame, err := c.encodeFrame(p)
 	if err != nil {
 		return 0, err
 	}
@@ -179,15 +179,28 @@ func (c *Connection) writeFinalFrame(frame []byte, timeout time.Duration) (int, 
 }
 
 func (c *Connection) writePDU(p pdu.PDU) (int, error) {
-	frame, err := encodeFrame(p)
+	frame, err := c.encodeFrame(p)
 	if err != nil {
 		return 0, err
 	}
 	return c.writeFrame(frame)
 }
 
-func encodeFrame(p pdu.PDU) ([]byte, error) {
-	buf := pdu.NewBuffer(make([]byte, 0, 64))
+func (c *Connection) encodeFrame(p pdu.PDU) ([]byte, error) {
+	// Use the received length for forwarded PDUs, and allow space for a
+	// full SMS on freshly constructed message requests.
+	size := int(p.GetHeader().CommandLength)
+	if size < 16 || size > 512 {
+		switch p.(type) {
+		case *pdu.SubmitSM, *pdu.DeliverSM, *pdu.SubmitMulti:
+			size = 256
+		default:
+			size = 64
+		}
+	}
+	buf := pdu.NewBuffer(make([]byte, 0, size))
+	// SMPP v5 §3.2.1.3. Version negotiation alone does not opt in
+	// to extended diagnostics on failed responses.
 	p.Marshal(buf)
 	if err := buf.Err(); err != nil {
 		return nil, pdu.NewEncodeError(p, err)

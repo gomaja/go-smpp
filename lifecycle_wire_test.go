@@ -43,7 +43,7 @@ func TestSessionLifecycleRequestResponsesTCP(t *testing.T) {
 					return response, false
 				}
 			}
-			session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, settings, 0)
+			session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, settings)
 			if err != nil {
 				_ = client.Close()
 				t.Fatal(err)

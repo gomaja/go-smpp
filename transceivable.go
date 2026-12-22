@@ -13,6 +13,9 @@ import (
 var ErrWindowNotConfigured = errors.New("window settings not configured")
 
 type transceivable struct {
+	boundAt      time.Time
+	stoppedAt    atomic.Pointer[time.Time]
+	reason       CloseReason
 	callbacks    callbackScope
 	settings     Settings
 	ctx          context.Context
@@ -26,13 +29,19 @@ type transceivable struct {
 	aliveState   int32
 	requestStore RequestStore
 	stopOnce     sync.Once
+	retryOnce    sync.Once
+	willRetry    bool
 	done         chan struct{}
 	closeErr     error
 }
 type TransceivableOption func(session *Session)
 
 func newTransceivable(conn *Connection, settings Settings, store RequestStore) *transceivable {
-	t := &transceivable{settings: settings, conn: conn, started: make(chan struct{}), done: make(chan struct{}), requestStore: store}
+	settings.metrics = generationMetrics(settings.metrics)
+	if conn != nil && settings.ReadBufferSize > 0 {
+		conn.readBufferSize = settings.ReadBufferSize
+	}
+	t := &transceivable{boundAt: time.Now(), settings: settings, conn: conn, started: make(chan struct{}), done: make(chan struct{}), requestStore: store}
 	t.ctx, t.cancel = context.WithCancel(context.Background())
 	outbound := settings
 	outbound.OnClosed = nil
@@ -48,7 +57,8 @@ func newTransceivable(conn *Connection, settings Settings, store RequestStore) *
 	t.in = newReceivable(conn, inbound, store)
 	t.in.callbacks.parent = &t.callbacks
 	t.in.owner = t.out.owner
-	t.in.discardedRequest = func(request Request) bool { return t.out.lineage.discarded(request) }
+	t.in.out = t.out
+
 	t.in.requestClose = t.stop
 	t.out.requestClose = t.stop
 	return t
@@ -99,6 +109,7 @@ func (t *transceivable) GetWindowSize() (int, error) {
 	defer cancel()
 	count, err := t.requestStore.WrittenLength(ctx, t.out.owner)
 	if err != nil {
+		t.settings.metrics.StoreErrors.Add(1)
 		return 0, err
 	}
 	return count + t.out.writtenCount(), nil
@@ -128,15 +139,17 @@ func (t *transceivable) expireRequests() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(t.ctx, t.settings.StoreAccessTimeOut)
-	requests := t.requestStore.List(ctx)
-	listErr := ctx.Err()
+	requests, listErr := t.requestStore.List(ctx)
+	if listErr == nil {
+		listErr = ctx.Err()
+	}
 	cancel()
 	if t.ctx.Err() != nil {
 		return
 	}
 	if listErr != nil {
 		t.out.lineage.orphaned.Store(true)
-		t.in.receivingError(listErr)
+		t.out.reportStoreError(listErr)
 	}
 	for _, request := range requests {
 		if t.ctx.Err() != nil {
@@ -164,13 +177,27 @@ func (t *transceivable) expireRequests() {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(t.ctx, t.settings.StoreAccessTimeOut)
+		if owned && !abandoned {
+			claimed, native := t.out.failNativeChecked(request, OutcomeCancelledAfterWrite, context.DeadlineExceeded)
+			if claimed {
+				cancel()
+				t.settings.metrics.RequestsExpired.Add(1)
+				continue
+			}
+			if native {
+				// Shutdown or another completion owns this native waiter; do not
+				// delete its local reservation out from under closeNative.
+				cancel()
+				continue
+			}
+		}
 		removed, err := t.out.deleteRequestContext(ctx, request)
 		cancel()
 		if err != nil {
 			if t.ctx.Err() != nil {
 				return
 			}
-			t.in.receivingError(err)
+			t.out.reportStoreError(err)
 			continue
 		}
 		if !removed || foreignClosed {
@@ -179,11 +206,14 @@ func (t *transceivable) expireRequests() {
 		// The local claim has now won. Abandonment before that claim suppresses
 		// completion; abandonment after it cannot find the local reservation.
 		abandoned = t.out.lineage.discarded(request)
+		if !abandoned {
+			t.settings.metrics.RequestsExpired.Add(1)
+		}
 		if !abandoned && t.settings.OnExpiredPduRequest != nil {
 			var closing bool
 			invokeCallback(&t.callbacks, func() { closing = t.settings.OnExpiredPduRequest(request.PDU) })
 			if closing {
-				t.stop(ConnectionIssue)
+				t.stop(handlerClosing)
 				return
 			}
 		}
@@ -192,14 +222,35 @@ func (t *transceivable) expireRequests() {
 
 func (t *transceivable) stop(state State) {
 	t.stopOnce.Do(func() {
+		now := time.Now()
+		t.stoppedAt.Store(&now)
+		t.out.setCause(ErrConnectionClosing)
+		switch state {
+		case ExplicitClosing:
+			t.reason = CloseReasonExplicit
+		case UnbindClosing:
+			t.reason = CloseReasonPeerUnbind
+		case handlerClosing:
+			state = UnbindClosing
+			t.reason = CloseReasonHandlerRequested
+		default:
+			t.reason = CloseReasonTransportError
+		}
+		if errors.Is(t.out.terminalError(), ErrKeepaliveTimeout) {
+			t.reason = CloseReasonKeepaliveTimeout
+		}
+		if errors.Is(t.out.terminalError(), pdu.ErrInvalidCommandLength) {
+			t.reason = CloseReasonProtocolError
+		}
 		atomic.StoreInt32(&t.aliveState, Closed)
+		t.settings.metrics.ActiveSessions.Store(0)
 		t.cancel()
 		// Mark both directions stopped before interrupting the socket, so an
 		// intentional shutdown cannot be mistaken for a fresh receive failure.
 		t.out.stop(StoppingProcessOnly)
 		t.in.stop(StoppingProcessOnly)
 		if state == ExplicitClosing {
-			t.conn.tryUnbind()
+			t.conn.tryUnbind(t.out.nextSequence)
 		}
 		// Closing the socket must precede every join, including a blocked writer.
 		t.closeErr = t.conn.Close()
@@ -228,3 +279,7 @@ func (t *transceivable) closing(state State) error {
 	}
 	return t.closeErr
 }
+
+func (t *transceivable) SessionID() SessionID               { return SessionID(t.out.owner) }
+func (t *transceivable) PeerCapabilities() PeerCapabilities { return t.conn.capabilities }
+func (t *transceivable) Stats() MetricsSnapshot             { return t.settings.metrics.snapshot() }

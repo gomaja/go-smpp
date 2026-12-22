@@ -59,7 +59,7 @@ The receive examples keep 8-bit UDH, 16-bit UDH and SAR references separate.
 They discard conflicting duplicate assemblies and never deliver an incomplete
 message when the receiver is full.
 
-Use `NewSessionContext(ctx, connector, settings, rebindingInterval, opts...)`
+Use `NewSessionContext(ctx, connector, settings, opts...)`
 with the built-in connectors to abandon the initial dial and bind, for example
 during shutdown. Pass a non-nil context. After it returns a session, cancelling
 or expiring ctx has no effect on that session or its rebinding; call
@@ -94,7 +94,7 @@ func main() {
 	session, err := gosmpp.NewSession(
 		gosmpp.TRXConnector(gosmpp.NonTLSDialer, auth),
 		gosmpp.Settings{
-			EnquireLink: time.Minute, ReadTimeout: 2 * time.Minute,
+			Keepalive: gosmpp.KeepaliveSettings{Interval: time.Minute}, ReadTimeout: 2 * time.Minute,
 			WriteTimeout:     5 * time.Second,
 			OnSubmitError:    func(_ pdu.PDU, err error) { log.Print(err) },
 			OnReceivingError: func(err error) { log.Print(err) },
@@ -103,7 +103,7 @@ func main() {
 				log.Printf("Received %T (responded: %t)", p, responded)
 			},
 			OnClosed: func(state gosmpp.State) { log.Print(state.String()) },
-		}, 5*time.Second)
+		}, gosmpp.WithRebindPolicy(gosmpp.RebindPolicy{InitialDelay: 5*time.Second}))
 	if err != nil {
 		log.Print(err)
 		return
@@ -115,12 +115,48 @@ func main() {
 
 | Setting | Contract |
 | --- | --- |
-| `ReadTimeout` | Must exceed both zero and `EnquireLink` for `NewSession`. |
+| `ReadTimeout` | Zero disables the deadline. A positive timeout must exceed the probe interval. |
 | `WriteTimeout` | Bounds transport writes; see [write deadlines](#write-deadlines). |
-| `EnquireLink` | Zero disables automatic keepalives. |
+| `Keepalive.Interval` | Zero disables automatic keepalives. |
+| `SubmitQueueSize` | Defaults to 64 frames. |
+| `MaxPendingBytes` | Bounds encoded frames waiting for or undergoing transport I/O. Zero disables the limit. |
+| `MaxInFlightRequests` | Native request capacity without a store. Zero uses the cleanup limit, normally 1024. |
+| `MaxUnresolvedRequests` | Defaults to 1024 retained cleanup identities. |
+| `ReadBufferSize` | Defaults to 16 KiB, allocated on first read. |
 
-The `rebindingInterval` argument to `NewSession` disables automatic rebinding
-when non-positive.
+`Settings.Rebind` or `WithRebindPolicy` enables automatic rebind. A zero policy
+disables it. Configure `InitialDelay`, `MaximumDelay`, `Multiplier`, `Jitter` and
+`MaxAttempts` to bound retries. `StableAfter` controls how long a bind must last
+to reset the attempt count. By default authentication, certificate verification
+and protocol failures stop retries. `Retry` runs before each scheduled attempt.
+Attempt 1 uses the lost connection's error. After a failed dial or bind, the
+next decision uses that failure and the upcoming attempt number.
+`Session.Done()` closes on permanent termination. Inspect `ClosedErr()` and
+`CloseReason()` for the terminal cause.
+
+`Session.Request(ctx, p)` waits for the matching response with or without a
+request store. It consumes that reply internally. A decoded typed response
+returns a nil error even when its status indicates failure. Check `IsOk()`.
+A negative acknowledgement or malformed reply returns the response and a
+`*RequestError`. Its `Written` flag means transmission started, so automatic
+resubmission risks duplicate delivery. Calling `Request` on a callback worker
+returns `ErrWouldDeadlock`. Use `TrySubmit` to avoid waiting on a queue, window
+or byte limit. A custom store still has its own access deadline.
+
+The default sequence mode preserves positive request sequences. Use
+`SequenceAlwaysAssign` to assign every outgoing request from the connection's
+allocator, or `NextSequence()` to allocate for an external waiter. Response
+constructors and parsing leave the standalone request counter unchanged.
+Without a store, asynchronous requests reserve their sequences until a matching
+reply arrives or the generation closes. To bound memory, the oldest pending
+sequence is released when the next write exceeds the larger of 4,096 entries
+and four times the in-flight limit. Avoid reusing sequences while late replies
+are possible.
+
+`SessionInfo()` includes the connection ID and negotiated capabilities.
+`Stats()` and `Settings.Observability` expose counters and metadata-only events.
+Hooks may run concurrently on different workers. Synchronize shared hook state.
+Treat submitted PDUs as immutable while the transport or store owns them.
 
 `Session.IsAlive()` reports liveness. `Session.SessionStatus()` returns the
 typed `SessionActive` / `SessionClosed` status. `Session.GetSystemIDStatus` also
@@ -128,10 +164,16 @@ reports the bind type and connection addresses.
 
 #### Write deadlines
 
-A positive `WriteTimeout` bounds transport writes. A non-positive value leaves
+On clients, a positive `WriteTimeout` bounds transport writes. Zero leaves
 ordinary writes without a deadline; protocol error and close-path responses use
-a 30-second fallback. Explicit shutdown attempts unbind with a 50-millisecond
-deadline regardless of `WriteTimeout`.
+a 30-second fallback. Explicit client shutdown attempts unbind with a
+50-millisecond deadline regardless of `WriteTimeout`.
+
+On servers, configure `WriteTimeout` to bound application writes. Synchronous
+replies, including error fallbacks and `unbind_resp`, always have a deadline.
+They use a positive account write timeout, then the account or server
+`UnbindTimeout`, then `DefaultBindTimeout` (30 seconds). Locally initiated
+unbind uses `UnbindTimeout`, defaulting to 50 milliseconds.
 
 ### Callbacks
 
@@ -200,7 +242,12 @@ explicit shutdown never rebinds.
 
 Client bind exchanges use `DefaultBindTimeout` (30 seconds), covering both the
 bind write and response read. Set `WithBindTimeout(duration)` on TX, RX or TRX
-connectors to change it; non-positive values use the default. Successful
+connectors to change it. Zero uses the default. Use `WithDialTimeout` for dialing
+and `WithTLSConfig` and `WithTLSHandshakeTimeout` for TLS. The connector uses
+`WithInterfaceVersion` to select the requested SMPP version. Without a peer
+`sc_interface_version`, optional parameters are disabled unless explicitly
+enabled with `WithAllowUnadvertisedOptionalParams(true)` (SMPP v3.4 §§3.4,
+5.3.2.25). Unsupported outgoing parameters cause a submission error. Successful
 exchanges clear this deadline before session I/O.
 
 Built-in connectors also expose `ConnectContext(context.Context)`, which
@@ -225,29 +272,28 @@ status (SMPP v3.4 §4.3.1).
 ### Request window
 
 Enable `WindowedRequestTracking` for TX/TRX correlation. Set a positive
-`StoreAccessTimeOut` and nonzero `MaxWindowSize` (at most 255). With positive
-`PduExpireTimeOut`, set a positive `ExpireCheckTimer`; non-positive timers
-disable expiry checks, and zero expiry disables expiration. `WithRequestStore`
+`StoreAccessTimeOut` and positive `MaxWindowSize`. With positive
+`PduExpireTimeOut`, set a positive `ExpireCheckTimer`; zero expiry disables expiration. `WithRequestStore`
 replaces the default in-memory store.
 
 #### Store contract
 
 | Store method | Required behavior |
 | --- | --- |
-| `Set(ctx, request)` | Atomically insert only an absent sequence; preserve an existing row and return `ErrSequenceInUse`. A failed `Set` is followed by conditional cleanup in case insertion committed before acknowledgement failed. |
+| `Reserve(ctx, request)` | Atomically insert only an absent `RequestKey{Owner, Sequence}`. Preserve an existing row and return `ErrSequenceInUse`. A failed `Reserve` is followed by conditional cleanup in case insertion committed before acknowledgement failed. |
 | `Get` / `List` | Preserve reservation metadata. `List` should be complete, but stale or truncated snapshots are supported for uncertain cleanup; recovery confirms identities with `Get`. |
 | `Delete(ctx, request)` | Atomically compare sequence, `Owner` and `ID`, then remove. Timestamps do not define identity. `false, nil` means absent or replaced. The local ledger also arbitrates completion; removal alone does not authorize a callback. |
 | `MarkWritten(ctx, request, sentAt)` | Set `WrittenAt` only on the matching pending reservation. Return `false, nil` for removed/replaced entries; never recreate one. |
-| `WrittenLength(ctx, excludeOwner)` | Count written application requests, excluding enquire_link and the specified nonzero owner; zero includes all owners. Update atomically with `Set`, `MarkWritten`, `Delete` and `Clear`. |
+| `WrittenLength(ctx, excludeOwner)` | Count written application requests, excluding enquire_link and the specified nonzero owner; zero includes all owners. Update atomically with `Reserve`, `MarkWritten`, `Delete` and `Clear`. |
 | `Length` | Count all reservations. |
 | `Clear` | Administrative operation, only after all owning sessions have closed. |
 
 Store operations must be safe concurrently and respect context cancellation.
 Cache eviction must not discard outstanding reservations: entries live until
-explicit removal. Preserve `Owner`, `ID`, `Lineage`, `TimeSent` and `WrittenAt`
+explicit removal. Preserve `Expected`, `Owner`, `ID`, `Lineage`, `TimeSent` and `WrittenAt`
 through storage and serialization. A session keeps its lineage through rebinds.
-`Get` returns false only for absence or a canceled context; a canceled `List`
-snapshot cannot establish absence. Live completion must use the library arbiter.
+`Get(ctx, key)` returns `(Request, bool, error)`. Only `false, nil` establishes
+absence. `List(ctx)` returns `([]Request, error)`. Both report corrupt records. Live completion must use the library arbiter.
 Before directly removing or clearing library-owned reservations, close every
 session using that store; direct removal otherwise invalidates the completion
 and admission ledger. Session cleanup conditionally deletes only reservations it
@@ -261,8 +307,7 @@ processes or restarts are negligible. Silent foreign cleanup requires an exact
 sequence and reservation ID retained in a known, finally closed local owner's
 ledger; an unknown process's rows are preserved.
 
-Separate backend namespaces per process remain recommended: capacity and
-sequence numbers are shared, and one process cannot reclaim another process's
+Separate backend namespaces per process remain recommended: capacity is shared, and one process cannot reclaim another process's
 rows after it exits. For absence recovery across local Sessions, reuse the same
 store instance (a pointer implementation or comparable value such as
 DefaultStore), rather than separate wrappers around one backend. Comparability
@@ -279,7 +324,7 @@ rate-limited recovery, so recovery does not require a successful new submission.
 #### Correlation and completion
 
 Window entries are reserved during `Submit`, before queue admission and writing,
-and removed independently of response callbacks. Reusing an outstanding sequence
+and removed independently of response callbacks. Reusing an outstanding sequence on the same connection
 returns `ErrSequenceInUse` without replacing its request or sending another PDU.
 `TimeSent` records reservation time and is available even to an immediate
 response; `WrittenAt` records completed writing.
@@ -298,13 +343,11 @@ before expiry does; only the winning path delivers completion. Failed cleanup
 cannot abandon a completion another path has already claimed. Store operations
 have bounded deadlines; application callbacks consume none of that deadline.
 
-A successful response-path Get returning a row remains usable even if its
-deadline has just elapsed. A missing row without a store deadline instead
-completes through the local ledger. A Get deadline or Delete error releases
-local written capacity and admission immediately because the response has
-arrived. It reaches `OnReceivingError`; an unclaimed reservation becomes
-abandoned, retaining its exact identity only for silent cleanup, with no
-response/expiry/close callback afterward.
+The response must match the expected command and sequence on the sending
+connection, with the generic_nack exception described below. An unrelated response leaves the transaction intact. A matching
+response releases capacity and completes the waiter or callback before store
+cleanup. Get and Delete failures reach `OnReceivingError` and retain the exact
+identity for silent repair.
 
 A malformed response is reported through `OnReceivingError` and, when
 correlated, through `OnExpectedPduResponse` with `Response.Err` set and a
@@ -316,20 +359,19 @@ rejected command ID.
 
 #### Capacity and enquire_link
 
-`SubmitContext` reserves a request under its own store-access budget before
-admission. The pre-write capacity check uses a separate budget; marking a
-successful write gets a fresh budget after transport I/O. Only written,
-unanswered application requests count against `MaxWindowSize`; queued
-reservations do not. Tracked enquire_link bypasses that limit and remains
+`SubmitContext` acquires byte and window capacity before reserving
+a request under its own store-access budget. The pre-write capacity check uses a separate budget; marking a
+successful write gets a fresh budget after transport I/O. A permit covers both queued and written work until completion.
+`GetWindowSize` reports only written, unanswered application requests.
+Asynchronous application enquire_link bypasses the permit limit and remains
 correlated.
 
-The next application or automatic enquiry retires the previous unanswered
-application enquiry without a response, expiry or close completion callback,
-keeping at most one written application enquiry outstanding per connection. Its
-late response is unexpected. Automatic keepalives always bypass the request
-store; their responses use `OnUnexpectedPduResponse` when tracking is enabled.
-An error retiring a previous enquiry reaches `OnReceivingError` and does not
-prevent the keepalive from being sent.
+A new asynchronous application enquiry retires the previous unanswered
+asynchronous application enquiry. Housekeeping uses one separate probe
+and consumes its matching reply internally. `Keepalive.IdleOnly` suppresses
+probes after recent traffic. Set `ResponseLimit` and `MaxMissed` to close a
+connection after consecutive missed probes. A zero response limit uses the
+interval. A zero miss limit disables timeout closure.
 
 #### Recovery
 
@@ -376,13 +418,13 @@ A fully written PDU whose `MarkWritten` update fails is reported through
 conditionally.
 
 Failed admissions are resolved when a bounded Get confirms their identity is
-absent or has been replaced, so a Set that never committed cannot retain a
-permanent cleanup hint. The most recent 1024 rejected identities remain as small
-tombstones after absence settlement, so a late-committing Set is removed
+absent or has been replaced, so a Reserve that never committed cannot retain a
+permanent cleanup hint. By default, the most recent 1024 rejected identities remain as small
+tombstones after absence settlement, so a late-committing Reserve is removed
 silently during close or recovery. This retention is bounded: older rejections
 and rows committed after final cleanup may require administrative removal.
 
-Each session lineage retains at most 1024 uncertain cleanup identities. Healthy
+By default each session lineage retains at most 1024 uncertain cleanup identities. Healthy
 queued and admission-waiting requests, successful cancellation rollbacks and
 identities retained after a close completion do not count toward that bound.
 Abandonment suppresses completion while its local cleanup identity remains, even
@@ -392,9 +434,11 @@ automatic keepalives remain independent of this bound.
 
 #### Close and store flush
 
-Close bounds backend cleanup by one `StoreAccessTimeOut`, with up to eight
-concurrent deletions. Every operation gets a fresh deadline limited by the
-remaining budget; final Close has no background-scan Get-count cap. The budget
+`CleanupTimeout` sets the aggregate backend budget for shutdown, including
+queue drain and final cleanup. Zero defaults to `StoreAccessTimeOut`. Up to
+eight deletions run concurrently. Each operation is limited by both
+`StoreAccessTimeOut` and the remaining budget. Final Close has no
+background-scan Get-count cap. The budget
 excludes local bookkeeping, store-error reporting and callbacks.
 
 Every locally owned transmitted request that has not completed or been abandoned
@@ -425,7 +469,7 @@ cancellation cannot strand a live producer. Application submissions also wait
 for a window admission permit before queueing; at most `MaxWindowSize`
 application requests are admitted until completion.
 
-Reserved requests still waiting for admission consume no permit. This keeps
+Waiting for a permit creates no backend reservation. This keeps
 producers from outrunning responses and makes a full window exert backpressure.
 Enquire_link bypasses admission permits.
 
@@ -441,10 +485,7 @@ queued reservations and enquire_link.
 
 In `OnClosePduRequest` and `OnRebind`, hand retry work to an application
 goroutine or application-owned queue and return. That goroutine can call
-`SubmitContext` with an application deadline. The returned
-`Transceiver`/`Transmitter` interface exposes `Submit`; obtain context
-submission with a type assertion to `interface { SubmitContext(context.Context,
-pdu.PDU) error }`. Always check the return value.
+`SubmitContext` with an application deadline. Both `Transceiver` and `Transmitter` expose `SubmitContext` directly. Always check the return value.
 
 ### Sending national-language text
 
@@ -582,23 +623,26 @@ func main() {
 
 ### Settings, accounts and handler
 
-Register ESME accounts and start a TCP listener. Empty `BindingTypes` permits
-TX, RX and TRX; zero `MaxSessions` is unlimited. A non-positive account
-`ReadTimeout` disables its read deadline; a positive value must exceed
-`EnquireLink`. Account write timeouts follow [write
-deadlines](#write-deadlines). Non-positive bind timeouts use
-`DefaultBindTimeout`. Construct the server with `NewServer`; a zero-value server
-returns `ErrServerNotInitialized` from operations, exposes empty accessor values
-and treats shutdown as a no-op.
+Construct a server with `NewServer`, register accounts with `StartSystemID`
+and call `Start` once. Empty `BindingTypes` allows TX, RX and TRX. A zero
+`MaxSessions` is unlimited. A positive `ReadTimeout` must exceed
+`Keepalive.Interval`. Negative limits and timeouts are invalid. See
+[write deadlines](#write-deadlines) for the synchronous reply policy.
+
+The [complete SMSC example](example/smsc_server/main.go) handles submissions,
+sends deliveries outside the callbacks and drains on interrupt.
 
 ```go
 package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"time"
 
 	gosmpp "github.com/gomaja/go-smpp"
@@ -610,18 +654,21 @@ func main() {
 	defer cancel()
 	server := gosmpp.NewServer(gosmpp.ServerSettings{
 		Address: "127.0.0.1:2775", SystemID: "smsc",
-		OnError: func(err error) { log.Print(err) },
+		OnSessionBound:  func(s *gosmpp.ServerSession) { log.Printf("Session %d bound as %v", s.ID(), s.Info().BindingType) },
+		OnSessionClosed: func(e gosmpp.ServerSessionCloseEvent) { log.Printf("Session %d closed (%s)", e.Info.ID, e.Reason) },
+		OnError:         func(err error) { log.Print(err) },
 	})
 	defer server.Stop()
+	var messageIDs atomic.Uint32
 	if err := server.StartSystemID(gosmpp.SystemIDConfig{
 		SystemID: "esme", Password: gosmpp.NewSecret("secret"), MaxSessions: 4,
 		ReadTimeout: 2 * time.Minute, WriteTimeout: 5 * time.Second,
-		EnquireLink: time.Minute,
+		Keepalive: gosmpp.KeepaliveSettings{Interval: time.Minute},
 		OnPDU: func(_ gosmpp.ServerSessionInfo, request pdu.PDU) (pdu.PDU, bool) {
 			log.Printf("Received %T", request)
 			if submit, ok := request.(*pdu.SubmitSM); ok {
 				response := submit.GetResponse().(*pdu.SubmitSMResp)
-				response.MessageID = "message-1"
+				response.MessageID = fmt.Sprintf("%08x", messageIDs.Add(1))
 				return response, false
 			}
 			if request.CanResponse() {
@@ -643,6 +690,13 @@ func main() {
 	for {
 		select {
 		case <-ctx.Done():
+			drain, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			if err := server.Shutdown(drain); err != nil {
+				log.Print(err)
+			}
+			stats := server.Stats()
+			log.Printf("Completed %d requests, abandoned %d", stats.RequestsCompleted, stats.RequestsAbandoned)
 			return
 		case <-ticker.C:
 			delivery := pdu.NewDeliverSM().(*pdu.DeliverSM)
@@ -650,12 +704,18 @@ func main() {
 				log.Print(err)
 				continue
 			}
-			// Success means queued; deliver_sm_resp carries the ESME's result.
+			// Wait for deliver_sm_resp outside the server callbacks.
 			deadline, stop := context.WithTimeout(ctx, time.Second)
-			err := server.SubmitToSystemID(deadline, "esme", delivery)
+			info, resp, err := server.RequestToSystemID(deadline, "esme", delivery)
 			stop()
 			if err != nil {
+				var failure *gosmpp.RequestError
+				if errors.As(err, &failure) && failure.Written {
+					log.Printf("Delivery on session %d may have reached peer, avoid automatic retry", info.ID)
+				}
 				log.Print(err)
+			} else if !resp.IsOk() {
+				log.Printf("Delivery rejected on session %d (%v)", info.ID, resp.GetHeader().CommandStatus)
 			}
 		}
 	}
@@ -670,8 +730,8 @@ at most 15 octets, excluding the terminator.
 
 ESME credential lengths are left to deployments.
 
-The server permits at most eight pre-bind control PDUs in total: enquire_link,
-generic_nack and unknown commands. A ninth closes the connection, and these
+By default the server permits eight pre-bind controls across enquire_link,
+generic_nack and unknown commands. Exceeding the limit closes the connection. These
 exchanges never extend the bind deadline. Unknown commands receive generic_nack
 with `ESME_RINVCMDID` before the server continues waiting. Other known requests
 received before the bind, such as unbind, close the connection without a
@@ -683,35 +743,91 @@ then closes. For interoperability, the server tolerates a nonzero request
 command_status; authentication and admission determine the bind response status.
 A binding type outside the account allow-list or an exhausted `MaxSessions`
 limit returns `ESME_RBINDFAIL`. The same Connection uses raw reads throughout
-the handshake and allocates its 128 KiB read buffer only on the first buffered
+the handshake and allocates its 16 KiB read buffer only on the first buffered
 Read after binding.
 
 Idle unauthenticated connections therefore retain no read buffer.
 Unknown-command diagnostics report the first occurrence immediately and one
 aggregate when the handshake ends, with counts for enquiries, generic nacks and
-unknown commands (including the rejected ninth control). Intentional shutdown
+unknown commands (including the first rejected control). Intentional shutdown
 suppresses the final aggregate. `ServerBindError` exposes rejection status and
 safe connection metadata through `OnError`, without the bind password.
 
-The handler receives a `ServerSessionInfo` value identifying the account, bind
-type, protocol version and addresses. Without a handler, permitted requests
-receive `ESME_RSYSERR` and responses are discarded.
+### Authorization and limits
 
-A handler returning `closeBind` closes after its response is written.
+Use `ServerSettings.BindAuthorizer` for dynamic accounts. A
+`BindAuthorizerFunc` receives the bind context and a `BindAttempt` with
+addresses, bind metadata and optional TLS state. Authenticate with
+`attempt.VerifyPassword(expectedSecret)`. Returning an error produces
+`ESME_RSYSERR` when a reply is still possible. Return a nonzero
+`BindDecision.Status` for an explicit rejection. A successful decision can set
+`AccountID`, limits, timers, handlers and a selector. The routing key defaults
+to the submitted system ID. The authorizer runs outside the server lock, owns
+authentication when configured and must honor cancellation.
 
-### SubmitToSystemID
+| Setting | Scope and default |
+| --- | --- |
+| `BindTimeout`, `TLSHandshakeTimeout` | Bind defaults to 30 seconds. TLS uses the earlier applicable deadline. |
+| `Limits.MaxConnections`, `MaxPendingBinds`, `MaxConcurrentAuth` | Concurrent connections, unfinished binds and authorizations. Zero leaves each unlimited. |
+| `Limits.MaxPreBindControls`, `MaxPDUSize` | Eight controls and the codec frame ceiling by default. A lower frame cap applies before and after bind. |
+| `DefaultSessionLimits` | `SessionLimits` defaults to a 16 KiB reader, 64 queued frames, 64 native requests and unlimited pending bytes. Nonzero account or decision fields override these defaults. |
 
-`GetSystemIDStatus` includes the bind type and typed `SessionActive` or
-`SessionClosed` status. `SystemIDs` lists accounts with bound sessions.
-Submission success means queued, not delivered; track `deliver_sm_resp` to learn
-the ESME's result.
+Use `UpdateSystemID(config, policy)` to change a live account. Existing and
+reserved sessions still count against the new cap. `AccountUpdateFutureBinds`
+keeps existing sessions. `AccountUpdateDrainSessions` sends bounded unbinds
+and `AccountUpdateDisconnectSessions` aborts the old connections.
+`AccountUpdateRevoke` needs only the account ID and removes the account.
+`StopSystemID` also revokes it.
 
-Delivery requires a live RX/TRX session; otherwise `SubmitToSystemID` returns
-`ErrNoLiveSession`. PDUs with optional parameters also require v3.4 or later.
-When live RX/TRX sessions exist but none accepts TLVs, submission returns
-`*gosmpp.UnsupportedOptionalParametersError` without sending. The context bounds
-waiting for queue capacity, not a later socket write. Handler responses to older
-peers have optional parameters stripped, with a diagnostic in `OnError`.
+### Session handles and delivery
+
+Each published `*ServerSession` has a fresh `ID()`, even when the peer
+reuses an address. `Info()` includes the bind metadata, `PeerCapabilities`
+and bind time. Use `Sessions(systemID)` or `Session(id)` for live handles.
+`GetSystemIDStatus` returns detached snapshots and `SystemIDs` lists accounts
+with live sessions.
+
+1. For a correlated delivery call `info, resp, err := server.RequestToSystemID(ctx, id, delivery)`
+   or `session.Request(ctx, delivery)`. The waiter exists before transmission.
+   Check `resp.IsOk()` even when `err == nil`. A matching `generic_nack` or
+   malformed response returns a `*RequestError`. SMPP v3.4 §4.3.1 gives a
+   nack no original command ID, so a simultaneous peer transaction with the
+   same sequence can be ambiguous.
+2. For queue admission use `info, err := server.SubmitToSystemID(ctx, id, p)`,
+   `SubmitToSession`, `session.Submit` or nonblocking `session.TrySubmit`.
+   A successful enqueue does not confirm delivery. If managing correlation
+   yourself, keep the handle from `SelectSession`, allocate with
+   `NextSequence`, set the sequence and install the waiter before submitting.
+   Key it by session ID and sequence. Also observe `Done()`.
+3. A full native window makes `Request` wait without holding a sequence.
+   `TrySubmit` can return `ErrWindowsFull`, `ErrSubmitQueueFull` or
+   `ErrPendingBytesLimit`. The library never automatically replays a delivery.
+   Treat `RequestError.Written` as a duplicate-delivery risk.
+
+Routing uses round robin in publication order. A server or account
+`SessionSelector` runs outside the lock on detached candidates. The chosen
+session must still belong to the account and remain eligible. Deliveries,
+data_sm and alert_notification need RX/TRX. Enquiries and unbind allow any
+bound role. Outbind is invalid on a bound session. Missing eligible sessions
+return `ErrNoLiveSession`. An older peer cannot receive optional parameters.
+Submission returns `*UnsupportedOptionalParametersError` without stripping.
+Handler replies to older peers are stripped with an `OnError` diagnostic.
+
+### Callbacks and telemetry
+
+Account, server and observability bound callbacks run in order after
+publication. Reading application traffic starts only after they return.
+Start blocking work on an application goroutine. Both request APIs reject
+callback workers with `ErrWouldDeadlock`. Native waiters consume matched
+responses. Other permitted responses reach `OnPDU`. A handler reply must
+echo the sequence and use the matching response command or generic_nack.
+An invalid reply triggers `OnError` and a header-only `ESME_RSYSERR` for a
+response-bearing request. Without a handler, requests get the same status.
+
+`ServerSettings.Observability` accepts a logger and concurrent hooks for
+binds, lifecycle, PDUs, requests, pressure and errors. `Stats()` on each
+handle reports that generation. Server counters include retired connections
+and current gauges. Logs and hooks omit passwords and message bodies.
 
 Write failures also reach `OnError` with account and remote address context. Use
 `errors.As(err, &submitError)` with `*gosmpp.SubmitError` to identify the PDU
@@ -741,13 +857,18 @@ disallowed responses are dropped.
 
 ### Shutdown
 
-`StopSystemID` removes an account and closes its connections, while `Stop()`
-closes all connections. External shutdown calls wait for handlers and cleanup;
-calls inside callbacks initiate shutdown as described above. A stopped server
-cannot restart.
+`session.Close()` and `CloseSession(id)` initiate bounded unbind.
+`Shutdown(ctx)` closes the listener, aborts handshakes and drains published
+sessions concurrently. Context expiry interrupts remaining transports.
+`Stop()` aborts immediately and joins cleanup. A stopped server cannot restart.
 
-`Stop` also closes the listener and handshaking connections. See the [callback
-contract](#close-and-the-callback-contract) for reentrant calls and wait cycles.
+The first close removes the session from routing, fails pending requests and
+closes `Done()`. The handle retains `CloseReason()` and `ClosedErr()`.
+For peer unbind the terminal error is `ErrPeerUnbind` and the server sends
+`unbind_resp` before dropping the socket. After worker and slot cleanup,
+`OnSessionClosed` runs once in account, server and hook order. Failed binds
+have neither lifecycle callback. External closes join callbacks subject to
+the [callback contract](#close-and-the-callback-contract).
 
 ## PDUs and codings
 
@@ -1205,19 +1326,22 @@ implementations as follows. The contracts above describe the resulting behavior.
 | Change | Replacement |
 | --- | --- |
 | `RequestStore.Delete` and `DefaultStore.Delete` take a `Request` and return `(bool, error)`. | Compare and remove sequence/Owner/ID atomically; let the library ledger arbitrate completion under the [correlation contract](#correlation-and-completion). |
-| `Set` reserves only absent sequences. | Return `ErrSequenceInUse` without overwriting. |
+| `Reserve` takes the place of `Set` and requires an absent owner/sequence pair. | Return `ErrSequenceInUse` without overwriting. |
 | `RequestStore` requires `MarkWritten` and `WrittenLength`; `DefaultStore` implements them. | Implement conditional metadata updates and atomic counts under the [store contract](#store-contract). |
 | `Submit` waits for an application-window permit; v1.0.1 failed the PDU through `OnSubmitError` with `ErrWindowsFull`. | Expect backpressure; use `SubmitContext` to bound waiting. A library callback receives `ErrSubmitQueueFull` when it would wait for a full window. |
 | `GetWindowSize` counts written, unanswered application requests, excluding enquire_link; v1.0.1 used store `Length`. | Use it for written window usage; use store `Length` when every reservation is needed. |
-| The example `CustomStore` is no longer comparable, and its constructor returns an error. | Share a pointer to one store instance and check `NewCustomStore` errors. |
-| `Request` gains `Owner`, `ID`, `Lineage`, `WrittenAt`; `Response` gains `Err`. | Preserve metadata through serialization and check `Response.Err` before interpreting a response. |
+| The example store serializes the expected command and both key fields. | Share the pointer returned by `NewCustomStore()`. |
+| `Request` gains `Expected`, `Owner`, `ID`, `Lineage`, `WrittenAt`; `Response` gains `Err`. | Preserve metadata through serialization and check `Response.Err` before interpreting a response. |
 | Rejections can return `ErrSequenceInUse`, `ErrSubmitQueueFull`, `ErrRequestCleanupFull` synchronously. | Check `Submit` / `SubmitContext`. Move callback retries to application goroutines with deadlines. |
-| Automatic enquiry responses are untracked; retiring a tracked enquiry emits no completion callback. | Observe automatic and late enquiry responses through `OnUnexpectedPduResponse`. |
+| Automatic enquiry responses are untracked; retiring a tracked enquiry emits no completion callback. | Observe probes with the PDU hook. Only unmatched responses reach `OnUnexpectedPduResponse`. |
 | Completion also depends on the local ledger; a missing response row can complete, and Close completes still-owned transmitted requests despite backend cleanup failure. | Follow the [completion](#correlation-and-completion) and [close/flush](#close-and-store-flush) contracts; callbacks run outside bounded store cleanup. |
 | `ErrRequestCleanupFull` counts uncertain cleanup identities, rather than healthy pending admissions or completed-close cleanup. | Handle the rejection and allow bounded recovery to progress; preserve conditional store operations and the [cleanup limits](#recovery). |
 | Stale or truncated List snapshots and non-comparable decorators are supported for recovery. | Keep List complete where possible; use Get to confirm uncertain identities and a stable comparable store instance for cross-lineage absence settlement. |
 
 ### Connections
+
+`SubmitToSystemID` now returns `(ServerSessionInfo, error)`. Use
+`RequestToSystemID` when the caller needs the response.
 
 | Change | Replacement |
 | --- | --- |

@@ -32,13 +32,13 @@ func testSessionCloseCycle(t *testing.T, count int) {
 	for i := range count {
 		conn, cleanup := newPipePair()
 		cleanups = append(cleanups, cleanup)
-		s, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, Settings{
+		s, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, Settings{SubmitQueueSize: 1,
 			ReadTimeout: time.Hour,
 			OnClosed: func(State) {
 				_ = sessions[(i+1)%count].Load().Close()
 				callbacks <- i
 			},
-		}, 0)
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,7 +108,7 @@ func TestServerLifecycleGatewayMutualClose(t *testing.T) {
 			lifecycleWait(t, entered)
 			conn, cleanup := newPipePair()
 			defer cleanup()
-			s, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, Settings{
+			s, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, Settings{SubmitQueueSize: 1,
 				ReadTimeout: time.Hour, OnClosed: func(State) {
 					close(upstreamClosing)
 					if accountOnly {
@@ -117,7 +117,7 @@ func TestServerLifecycleGatewayMutualClose(t *testing.T) {
 						srv.Stop()
 					}
 				},
-			}, 0)
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -149,14 +149,14 @@ func TestLifecycleApplicationGoroutineStillJoins(t *testing.T) {
 	defer unblock()
 	var s *Session
 	var err error
-	s, err = NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, Settings{
+	s, err = NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, Settings{SubmitQueueSize: 1,
 		ReadTimeout: time.Hour,
 		OnClosed: func(State) {
 			close(entered)
 			go func() { _ = s.Close(); close(returned) }()
 			<-release
 		},
-	}, 0)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

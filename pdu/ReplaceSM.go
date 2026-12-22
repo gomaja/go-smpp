@@ -19,10 +19,12 @@ type ReplaceSM struct {
 }
 
 // NewReplaceSM returns ReplaceSM PDU.
-func NewReplaceSM() PDU {
+func NewReplaceSM() PDU { return newReplaceSM(newBase()) }
+
+func newReplaceSM(initial base) PDU {
 	message, _ := NewShortMessage("")
 	c := &ReplaceSM{
-		base:                 newBase(),
+		base:                 initial,
 		SourceAddr:           NewAddress(),
 		ScheduleDeliveryTime: data.DFLT_SCHEDULE,
 		ValidityPeriod:       data.DFLT_VALIDITY,

@@ -16,7 +16,7 @@ type SubmitSMResp struct {
 // NewSubmitSMResp returns new SubmitSMResp.
 func NewSubmitSMResp() PDU {
 	c := &SubmitSMResp{
-		base:      newBase(),
+		base:      newEmptyBase(),
 		MessageID: data.DFLT_MSGID,
 	}
 	c.CommandID = data.SUBMIT_SM_RESP

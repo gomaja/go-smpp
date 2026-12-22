@@ -17,9 +17,11 @@ type DataSM struct {
 }
 
 // NewDataSM returns new data sm pdu.
-func NewDataSM() PDU {
+func NewDataSM() PDU { return newDataSM(newBase()) }
+
+func newDataSM(initial base) PDU {
 	c := &DataSM{
-		base:               newBase(),
+		base:               initial,
 		ServiceType:        data.DFLT_SRVTYPE,
 		SourceAddr:         NewAddress(),
 		DestAddr:           NewAddress(),

@@ -43,7 +43,7 @@ func TestStartCloseConcurrent(t *testing.T) {
 			conn, cleanup := newPipePair()
 			v := newTransmittable(conn, Settings{
 				WriteTimeout: time.Second,
-				EnquireLink:  50 * time.Millisecond,
+				Keepalive:    KeepaliveSettings{Interval: 50 * time.Millisecond},
 			}, nil)
 
 			raceStartAndClose(func() { v.start() }, func() { _ = v.close(StoppingProcessOnly) })
@@ -67,7 +67,7 @@ func TestStartCloseConcurrent(t *testing.T) {
 			v := newTransceivable(conn, Settings{
 				ReadTimeout:  time.Second,
 				WriteTimeout: time.Second,
-				EnquireLink:  50 * time.Millisecond,
+				Keepalive:    KeepaliveSettings{Interval: 50 * time.Millisecond},
 			}, nil)
 
 			raceStartAndClose(func() { v.start() }, func() { _ = v.Close() })

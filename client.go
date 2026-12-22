@@ -29,9 +29,13 @@ func (unboundAddr) String() string  { return "" }
 // A Session that is registered but has no bound transceiver — bind lost and
 // rebinding not yet completed, or created before its first successful bind —
 // is reported as closed with placeholder addresses rather than panicking.
-func (s *Session) GetSystemIDStatus(systemID string) SystemIDStatus {
+func (s *Session) GetSystemIDStatus() SystemIDStatus {
 	c := s.bound()
 	if c == nil {
+		systemID := ""
+		if b, ok := s.c.(*connector); ok {
+			systemID = b.auth.SystemID
+		}
 		return SystemIDStatus{
 			SystemID:    systemID,
 			LocalAddr:   unboundAddr{},
@@ -41,12 +45,17 @@ func (s *Session) GetSystemIDStatus(systemID string) SystemIDStatus {
 		}
 	}
 
+	info := s.info(c)
 	return SystemIDStatus{
-		SystemID:    systemID,
-		LocalAddr:   c.conn.LocalAddr(),
-		RemoteAddr:  c.conn.RemoteAddr(),
-		Status:      c.GetSessionStatus(),
-		BindingType: s.bindingType(),
+		ID:               info.ID,
+		SystemID:         info.SystemID,
+		BindingType:      info.BindingType,
+		InterfaceVersion: info.Capabilities.EffectiveVersion,
+		Capabilities:     info.Capabilities,
+		BoundAt:          info.BoundAt,
+		LocalAddr:        info.LocalAddr,
+		RemoteAddr:       info.RemoteAddr,
+		Status:           c.GetSessionStatus(),
 	}
 }
 

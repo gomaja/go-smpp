@@ -43,3 +43,39 @@ func CreatePDUFromCmdID(cmdID data.CommandIDType) (PDU, error) {
 	}
 	return nil, ErrUnknownCommandID
 }
+
+// The incoming header supplies its own sequence (SMPP v3.4 §5.1.4).
+func createPDUForUnmarshal(id data.CommandIDType) (PDU, error) {
+	switch id {
+	case data.BIND_TRANSMITTER:
+		return newBindRequest(Transmitter, newEmptyBase()), nil
+	case data.BIND_TRANSCEIVER:
+		return newBindRequest(Transceiver, newEmptyBase()), nil
+	case data.BIND_RECEIVER:
+		return newBindRequest(Receiver, newEmptyBase()), nil
+	case data.UNBIND:
+		return newUnbind(newEmptyBase()), nil
+	case data.OUTBIND:
+		return newOutbind(newEmptyBase()), nil
+	case data.SUBMIT_SM:
+		return newSubmitSM(newEmptyBase()), nil
+	case data.SUBMIT_MULTI:
+		return newSubmitMulti(newEmptyBase()), nil
+	case data.DELIVER_SM:
+		return newDeliverSM(newEmptyBase()), nil
+	case data.DATA_SM:
+		return newDataSM(newEmptyBase()), nil
+	case data.QUERY_SM:
+		return newQuerySM(newEmptyBase()), nil
+	case data.CANCEL_SM:
+		return newCancelSM(newEmptyBase()), nil
+	case data.REPLACE_SM:
+		return newReplaceSM(newEmptyBase()), nil
+	case data.ENQUIRE_LINK:
+		return newEnquireLink(newEmptyBase()), nil
+	case data.ALERT_NOTIFICATION:
+		return newAlertNotification(newEmptyBase()), nil
+	default:
+		return CreatePDUFromCmdID(id)
+	}
+}

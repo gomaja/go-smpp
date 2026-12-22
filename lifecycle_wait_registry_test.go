@@ -112,7 +112,7 @@ func TestLifecycleQueueWaitRejectsThreeInstanceCycle(t *testing.T) {
 func TestLifecycleSubmitContextCancellationRemovesQueueWait(t *testing.T) {
 	conn, cleanup := newPipePair()
 	defer cleanup()
-	out := newTransmittable(conn, Settings{}, nil)
+	out := newTransmittable(conn, Settings{SubmitQueueSize: 1}, nil)
 	if err := out.Submit(pdu.NewSubmitSM()); err != nil {
 		t.Fatal(err)
 	}

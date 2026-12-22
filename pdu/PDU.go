@@ -74,8 +74,10 @@ type base struct {
 	OptionalParameters []Field
 }
 
+func newEmptyBase() base { return base{OptionalParameters: make([]Field, 0)} }
+
 func newBase() (v base) {
-	v.OptionalParameters = make([]Field, 0)
+	v = newEmptyBase()
 	v.AssignSequenceNumber()
 	return
 }
@@ -293,7 +295,14 @@ func (c *base) GetOptionalMessagePayload() (data []byte, found bool) {
 // Parse reads one complete PDU frame from r. Invalid content returns a
 // DecodeError after consuming the frame. Incomplete reads wrap ErrIncompletePDU
 // and the reader error; unsupported command lengths wrap ErrInvalidCommandLength.
-func Parse(r io.Reader) (pdu PDU, err error) {
+func Parse(r io.Reader) (PDU, error) { return ParseWithLimit(r, data.MAX_PDU_LEN) }
+
+// ParseWithLimit enforces a local frame limit before allocating the body.
+// Zero uses the codec ceiling. A framing error requires disconnecting.
+func ParseWithLimit(r io.Reader, limit int) (pdu PDU, err error) {
+	if limit <= 0 || limit > data.MAX_PDU_LEN {
+		limit = data.MAX_PDU_LEN
+	}
 	var headerBytes [16]byte
 
 	if _, err = io.ReadFull(r, headerBytes[:]); err != nil {
@@ -302,7 +311,7 @@ func Parse(r io.Reader) (pdu PDU, err error) {
 	}
 
 	header := ParseHeader(headerBytes)
-	if header.CommandLength < 16 || header.CommandLength > data.MAX_PDU_LEN {
+	if header.CommandLength < 16 || int(header.CommandLength) > limit {
 		err = fmt.Errorf("%w (%d): %w", ErrInvalidCommandLength, header.CommandLength, ErrInvalidPDU)
 		return
 	}
@@ -317,7 +326,7 @@ func Parse(r io.Reader) (pdu PDU, err error) {
 	}
 
 	// try to create pdu
-	if pdu, err = CreatePDUFromCmdID(header.CommandID); err == nil {
+	if pdu, err = createPDUForUnmarshal(header.CommandID); err == nil {
 		buf := NewBuffer(make([]byte, 0, header.CommandLength))
 		_, _ = buf.Write(headerBytes[:])
 		if len(bodyBytes) > 0 {

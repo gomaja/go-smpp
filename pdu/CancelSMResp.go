@@ -12,7 +12,7 @@ type CancelSMResp struct {
 // NewCancelSMResp returns CancelSMResp.
 func NewCancelSMResp() PDU {
 	c := &CancelSMResp{
-		base: newBase(),
+		base: newEmptyBase(),
 	}
 	c.CommandID = data.CANCEL_SM_RESP
 	return c

@@ -20,12 +20,12 @@ type windowUncertaintyLateStore struct {
 	late   Request
 }
 
-func (s *windowUncertaintyLateStore) Set(ctx context.Context, request Request) error {
+func (s *windowUncertaintyLateStore) Reserve(ctx context.Context, request Request) error {
 	if s.outage {
 		s.late = request
 		return context.DeadlineExceeded
 	}
-	return s.DefaultStore.Set(ctx, request)
+	return s.DefaultStore.Reserve(ctx, request)
 }
 func (s *windowUncertaintyLateStore) Delete(ctx context.Context, request Request) (bool, error) {
 	if s.outage {
@@ -53,10 +53,10 @@ func TestWindowUncertaintyLateCommitAfterAbsenceIsSilent(t *testing.T) {
 			}
 			store.outage = false
 			forceCleanupScan(v.out)
-			if _, present := store.Get(context.Background(), rejected.GetSequenceNumber()); present {
+			if _, present, _ := store.Get(context.Background(), RequestKey{Owner: v.out.owner, Sequence: rejected.GetSequenceNumber()}); present {
 				t.Fatal("remote operation committed before absence recovery")
 			}
-			if err := store.DefaultStore.Set(context.Background(), store.late); err != nil {
+			if err := store.DefaultStore.Reserve(context.Background(), store.late); err != nil {
 				t.Fatal(err)
 			}
 			// An unsolicited response cannot turn the rejected admission into a
@@ -70,7 +70,7 @@ func TestWindowUncertaintyLateCommitAfterAbsenceIsSilent(t *testing.T) {
 			case "close":
 				_ = v.Close()
 			}
-			if _, present := store.Get(context.Background(), rejected.GetSequenceNumber()); present {
+			if _, present, _ := store.Get(context.Background(), RequestKey{Owner: v.out.owner, Sequence: rejected.GetSequenceNumber()}); present {
 				t.Errorf("late remote reservation survived %s cleanup", cleanupPath)
 			}
 			_ = v.Close()
@@ -86,8 +86,8 @@ type windowUncertaintyArrivalStore struct {
 	arrived chan struct{}
 }
 
-func (s *windowUncertaintyArrivalStore) Set(ctx context.Context, request Request) error {
-	err := s.DefaultStore.Set(ctx, request)
+func (s *windowUncertaintyArrivalStore) Reserve(ctx context.Context, request Request) error {
+	err := s.DefaultStore.Reserve(ctx, request)
 	s.arrived <- struct{}{}
 	return err
 }
@@ -162,11 +162,10 @@ func TestWindowUncertaintyHealthyConcurrentProducersWait(t *testing.T) {
 		workers.Wait()
 	})
 	close(start)
-	// Every producer has either reserved or hit the old cleanup cap before
-	// the peer releases any capacity. Scheduling cannot hide excess producers.
+	// Only permitted producers can reach the backend before any response.
 	deadline := time.NewTimer(20 * time.Second)
 	defer deadline.Stop()
-	for range producers {
+	for range settings.MaxWindowSize {
 		select {
 		case <-store.arrived:
 		case <-deadline.C:
@@ -209,8 +208,8 @@ type windowUncertaintyTruncatedStore struct {
 	replaceOnGet *Request
 }
 
-func (s *windowUncertaintyTruncatedStore) Set(ctx context.Context, request Request) error {
-	if err := s.DefaultStore.Set(ctx, request); err != nil {
+func (s *windowUncertaintyTruncatedStore) Reserve(ctx context.Context, request Request) error {
+	if err := s.DefaultStore.Reserve(ctx, request); err != nil {
 		return err
 	}
 	if s.outage {
@@ -224,16 +223,16 @@ func (s *windowUncertaintyTruncatedStore) Delete(ctx context.Context, request Re
 	}
 	return s.DefaultStore.Delete(ctx, request)
 }
-func (*windowUncertaintyTruncatedStore) List(context.Context) []Request { return nil }
-func (s *windowUncertaintyTruncatedStore) Get(ctx context.Context, sequence int32) (Request, bool) {
-	request, exists := s.DefaultStore.Get(ctx, sequence)
+func (*windowUncertaintyTruncatedStore) List(context.Context) ([]Request, error) { return nil, nil }
+func (s *windowUncertaintyTruncatedStore) Get(ctx context.Context, sequence RequestKey) (Request, bool, error) {
+	request, exists, _ := s.DefaultStore.Get(ctx, sequence)
 	if exists && s.replaceOnGet != nil {
 		replacement := *s.replaceOnGet
 		s.replaceOnGet = nil
 		_, _ = s.DefaultStore.Delete(context.Background(), request)
-		_ = s.DefaultStore.Set(context.Background(), replacement)
+		_ = s.DefaultStore.Reserve(context.Background(), replacement)
 	}
-	return request, exists
+	return request, exists, ctx.Err()
 }
 
 func TestWindowUncertaintyTruncatedListCleansExactReservation(t *testing.T) {
@@ -257,7 +256,7 @@ func TestWindowUncertaintyTruncatedListCleansExactReservation(t *testing.T) {
 			if err := out.Submit(message); !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("ambiguous Set: %v", err)
 			}
-			original, exists := store.DefaultStore.Get(context.Background(), message.GetSequenceNumber())
+			original, exists, _ := store.DefaultStore.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: message.GetSequenceNumber()})
 			if !exists {
 				t.Fatal("remote Set did not commit")
 			}
@@ -268,7 +267,7 @@ func TestWindowUncertaintyTruncatedListCleansExactReservation(t *testing.T) {
 			}
 			store.outage = false
 			forceCleanupScan(out)
-			current, remains := store.DefaultStore.Get(context.Background(), message.GetSequenceNumber())
+			current, remains, _ := store.DefaultStore.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: message.GetSequenceNumber()})
 			if replaced {
 				if !remains || current != replacement {
 					t.Fatal("identity-conditional cleanup removed or changed replacement")
@@ -311,12 +310,12 @@ func TestWindowUncertaintyLateCommitCleanupPreservesOtherIdentity(t *testing.T) 
 			case "Lineage":
 				replacement.Lineage++
 			}
-			if err := store.DefaultStore.Set(context.Background(), replacement); err != nil {
+			if err := store.DefaultStore.Reserve(context.Background(), replacement); err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _, _ = store.DefaultStore.Delete(context.Background(), replacement) }()
 			forceCleanupScan(out)
-			if current, exists := store.Get(context.Background(), replacement.GetSequenceNumber()); !exists || current != replacement {
+			if current, exists, _ := store.Get(context.Background(), replacement.Key()); !exists || current != replacement {
 				t.Fatalf("late-commit cleanup removed or modified reservation with different %s", field)
 			}
 		})
@@ -357,11 +356,11 @@ func TestWindowUncertaintyLateCommitRetentionIsBounded(t *testing.T) {
 	if !out.lineage.discarded(latest) {
 		t.Fatal("bounded retention dropped the newest rejected identity")
 	}
-	if err := store.DefaultStore.Set(context.Background(), latest); err != nil {
+	if err := store.DefaultStore.Reserve(context.Background(), latest); err != nil {
 		t.Fatal(err)
 	}
 	forceCleanupScan(out)
-	if _, exists := store.Get(context.Background(), latest.GetSequenceNumber()); exists {
+	if _, exists, _ := store.Get(context.Background(), latest.Key()); exists {
 		t.Fatal("newest late commit survived bounded cleanup")
 	}
 	_ = out.close(ExplicitClosing)
@@ -377,7 +376,7 @@ type windowUncertaintyFailingAdmissionStore struct {
 	failDelete atomic.Bool
 }
 
-func (s *windowUncertaintyFailingAdmissionStore) Set(ctx context.Context, _ Request) error {
+func (s *windowUncertaintyFailingAdmissionStore) Reserve(ctx context.Context, _ Request) error {
 	s.entered <- struct{}{}
 	select {
 	case <-s.release:
@@ -402,6 +401,7 @@ func TestWindowUncertaintyConcurrentFailedAdmissionsStayBounded(t *testing.T) {
 	}
 	store.failDelete.Store(true)
 	settings := lifecycleSettings()
+	settings.MaxWindowSize = producers
 	settings.StoreAccessTimeOut = 15 * time.Second
 	out := newTransmittable(conn, settings, store)
 	out.reclaimMu.Lock()

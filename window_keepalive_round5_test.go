@@ -22,7 +22,7 @@ func TestWindowApplicationEnquiriesRetirePreviousUnansweredRequest(t *testing.T)
 			t.Fatal(err)
 		}
 		if previous != nil {
-			if _, exists := store.Get(context.Background(), previous.GetSequenceNumber()); exists {
+			if _, exists, _ := store.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: previous.GetSequenceNumber()}); exists {
 				t.Fatal("previous unanswered enquiry remained tracked")
 			}
 		}
@@ -40,7 +40,7 @@ func TestWindowHousekeepingEnquirySurvivesStoreOutage(t *testing.T) {
 	conn, _, frames := windowResponsePeer(t)
 	store := &cleanupOutageStore{DefaultStore: NewDefaultStore()}
 	settings := lifecycleSettings()
-	settings.EnquireLink = time.Millisecond
+	settings.Keepalive.Interval = time.Millisecond
 	closed, failures := make(chan State, 1), make(chan error, 8)
 	var unsent atomic.Int32
 	settings.OnClosed = func(state State) { closed <- state }
@@ -49,7 +49,7 @@ func TestWindowHousekeepingEnquirySurvivesStoreOutage(t *testing.T) {
 	out := newTransmittable(conn, settings, store)
 	defer func() { store.outage.Store(false); _ = out.close(ExplicitClosing) }()
 	// Install a real application enquiry before starting the ticker, then make
-	// its retirement unavailable. The next keepalive must still reach the peer.
+	// the store unavailable. The next keepalive must still reach the peer.
 	if _, err := out.write(pdu.NewEnquireLink()); err != nil {
 		t.Fatal(err)
 	}
@@ -66,13 +66,8 @@ func TestWindowHousekeepingEnquirySurvivesStoreOutage(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("housekeeping enquiry did not reach the peer")
 	}
-	select {
-	case err := <-failures:
-		if err == nil || err.Error() != "store unavailable" {
-			t.Fatalf("failed retirement error = %v, want store unavailable", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("failed retirement was not reported via OnReceivingError")
+	if n, _ := store.DefaultStore.Length(t.Context()); n != 1 || len(failures) != 0 {
+		t.Fatal("housekeeping attempted to retire application enquiry")
 	}
 	if store.sets.Load() != 1 || unsent.Load() != 0 || atomic.LoadInt32(&out.aliveState) != Alive {
 		t.Fatalf("housekeeping used request store or dropped bind: Set=%d unsent=%d alive=%d", store.sets.Load(), unsent.Load(), atomic.LoadInt32(&out.aliveState))
@@ -83,7 +78,7 @@ func TestWindowHousekeepingEnquiriesRemainUntracked(t *testing.T) {
 	conn, _, frames := windowResponsePeer(t)
 	store := &cleanupOutageStore{DefaultStore: NewDefaultStore()}
 	settings := lifecycleSettings()
-	settings.EnquireLink = time.Millisecond
+	settings.Keepalive.Interval = time.Millisecond
 	out := newTransmittable(conn, settings, store)
 	out.start()
 	defer func() { _ = out.close(ExplicitClosing) }()

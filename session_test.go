@@ -13,15 +13,15 @@ func TestInvalidSessionSettings(t *testing.T) {
 
 	_, err := NewSession(
 		TXConnector(NonTLSDialer, auth),
-		Settings{}, 2*time.Second)
+		Settings{ReadTimeout: -1}, WithRebindPolicy(RebindPolicy{InitialDelay: 2 * time.Second}))
 	require.Error(t, err)
 
 	_, err = NewSession(
 		RXConnector(NonTLSDialer, auth),
 		Settings{
 			ReadTimeout: 200 * time.Millisecond,
-			EnquireLink: 333 * time.Millisecond,
-		}, 2*time.Second)
+			Keepalive:   KeepaliveSettings{Interval: 333 * time.Millisecond},
+		}, WithRebindPolicy(RebindPolicy{InitialDelay: 2 * time.Second}))
 	require.Error(t, err)
 }
 
@@ -58,7 +58,7 @@ func TestGetWindowSize(t *testing.T) {
 			s, err := NewSession(c, Settings{
 				ReadTimeout:             time.Minute,
 				WindowedRequestTracking: window,
-			}, 0)
+			})
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, s.Close()) })
 

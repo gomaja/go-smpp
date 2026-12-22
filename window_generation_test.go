@@ -45,7 +45,7 @@ func seedWindowRequest(t *testing.T, out *transmittable, request Request) {
 		out.rememberWritten(request, writtenAt)
 	}
 	request.WrittenAt = writtenAt
-	if err := out.requestStore.Set(context.Background(), request); err != nil {
+	if err := out.requestStore.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -204,7 +204,7 @@ func TestWindowPendingWriteDoesNotExpire(t *testing.T) {
 	sentAfter := time.Now()
 	close(gate.release)
 	lifecycleWait(t, done)
-	written, ok := store.Get(context.Background(), request.GetSequenceNumber())
+	written, ok, _ := store.Get(context.Background(), RequestKey{Owner: v.out.owner, Sequence: request.GetSequenceNumber()})
 	if !ok || written.WrittenAt.Before(sentAfter) {
 		t.Errorf("expiry clock did not begin after write: entry=%v sent=%v completion gate=%v", ok, written.WrittenAt, sentAfter)
 	}
@@ -331,7 +331,7 @@ func TestWindowSharedStoreResponseProtectsOtherLiveGeneration(t *testing.T) {
 	if _, err := b.out.write(message); err != nil {
 		t.Fatal(err)
 	}
-	request, ok := store.Get(context.Background(), message.GetSequenceNumber())
+	request, ok, _ := store.Get(context.Background(), RequestKey{Owner: b.out.owner, Sequence: message.GetSequenceNumber()})
 	if !ok {
 		t.Fatal("written reservation missing")
 	}
@@ -351,7 +351,7 @@ func TestWindowStoreMarkWrittenIsConditional(t *testing.T) {
 	store := NewDefaultStore()
 	marker := store
 	request := Request{PDU: pdu.NewSubmitSM(), Owner: 1, ID: 1}
-	if err := store.Set(context.Background(), request); err != nil {
+	if err := store.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Delete(context.Background(), request); err != nil {
@@ -362,7 +362,7 @@ func TestWindowStoreMarkWrittenIsConditional(t *testing.T) {
 	}
 	replacement := request
 	replacement.ID++
-	if err := store.Set(context.Background(), replacement); err != nil {
+	if err := store.Reserve(context.Background(), replacement); err != nil {
 		t.Fatal(err)
 	}
 	if marked, err := marker.MarkWritten(context.Background(), request, time.Now()); err != nil || marked {
@@ -372,7 +372,7 @@ func TestWindowStoreMarkWrittenIsConditional(t *testing.T) {
 	if marked, err := marker.MarkWritten(context.Background(), replacement, sent); err != nil || !marked {
 		t.Fatalf("pending request not marked: marked=%v error=%v", marked, err)
 	}
-	written, _ := store.Get(context.Background(), request.GetSequenceNumber())
+	written, _, _ := store.Get(context.Background(), request.Key())
 	if !written.WrittenAt.Equal(sent) {
 		t.Fatalf("timestamp=%v, want %v", written.WrittenAt, sent)
 	}
@@ -484,7 +484,7 @@ func TestWindowStoreMarkWrittenRejectsStaleMetadata(t *testing.T) {
 		t.Run(change.name, func(t *testing.T) {
 			store := NewDefaultStore()
 			pending := Request{PDU: pdu.NewEnquireLink(), Owner: 41, ID: 43}
-			if err := store.Set(context.Background(), pending); err != nil {
+			if err := store.Reserve(context.Background(), pending); err != nil {
 				t.Fatal(err)
 			}
 			stale := pending
@@ -496,7 +496,7 @@ func TestWindowStoreMarkWrittenRejectsStaleMetadata(t *testing.T) {
 	}
 	store := NewDefaultStore()
 	written := Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Now(), WrittenAt: time.Now(), Owner: 47, ID: 53}
-	if err := store.Set(context.Background(), written); err != nil {
+	if err := store.Reserve(context.Background(), written); err != nil {
 		t.Fatal(err)
 	}
 	if marked, err := store.MarkWritten(context.Background(), written, time.Now()); err != nil || marked {

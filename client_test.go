@@ -16,11 +16,11 @@ func TestSessionStatusBindingType(t *testing.T) {
 			s, peer, cleanup := boundSession(t)
 			defer func() { _ = peer.Close(); cleanup() }()
 			s.c = &connector{bindingType: bt}
-			if got := s.GetSystemIDStatus("sys").BindingType; got != bt {
+			if got := s.GetSystemIDStatus().BindingType; got != bt {
 				t.Fatalf("bound binding type=%v, want %v", got, bt)
 			}
 			s.trx.Store((*transceivable)(nil))
-			if got := s.GetSystemIDStatus("sys").BindingType; got != bt {
+			if got := s.GetSystemIDStatus().BindingType; got != bt {
 				t.Fatalf("unbound binding type=%v, want %v", got, bt)
 			}
 		})
@@ -55,10 +55,10 @@ func TestSessionGetSystemIDStatus_Unbound(t *testing.T) {
 
 	var status SystemIDStatus
 	require.NotPanics(t, func() {
-		status = s.GetSystemIDStatus("sys-1")
+		status = s.GetSystemIDStatus()
 	})
 
-	require.Equal(t, "sys-1", status.SystemID)
+	require.Equal(t, "", status.SystemID)
 	require.Equal(t, SessionClosed, status.Status)
 
 	// Addresses must be non-nil so that callers formatting them do not panic
@@ -77,9 +77,9 @@ func TestSessionGetSystemIDStatus_Bound(t *testing.T) {
 	s, _, cleanup := boundSession(t)
 	defer cleanup()
 
-	status := s.GetSystemIDStatus("sys-1")
+	status := s.GetSystemIDStatus()
 
-	require.Equal(t, "sys-1", status.SystemID)
+	require.Equal(t, "", status.SystemID)
 	require.Equal(t, SessionActive, status.Status)
 	require.NotNil(t, status.LocalAddr)
 	require.NotNil(t, status.RemoteAddr)
@@ -89,11 +89,11 @@ func TestSessionGetSystemIDStatus_AfterClose(t *testing.T) {
 	s, server, _ := boundSession(t)
 	defer func() { _ = server.Close() }()
 
-	require.Equal(t, SessionActive, s.GetSystemIDStatus("sys-1").Status)
+	require.Equal(t, SessionActive, s.GetSystemIDStatus().Status)
 
 	require.NoError(t, s.Close())
 
-	require.Equal(t, SessionClosed, s.GetSystemIDStatus("sys-1").Status)
+	require.Equal(t, SessionClosed, s.GetSystemIDStatus().Status)
 }
 
 func TestSessionIsAlive(t *testing.T) {
@@ -154,7 +154,7 @@ func TestSessionStatusConcurrentWithClose(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 50 {
-				_ = s.GetSystemIDStatus("sys-1")
+				_ = s.GetSystemIDStatus()
 				_ = s.IsAlive()
 				_ = s.SessionStatus()
 			}
@@ -171,5 +171,5 @@ func TestSessionStatusConcurrentWithClose(t *testing.T) {
 
 	// Whatever the interleaving, the session ends closed.
 	require.False(t, s.IsAlive())
-	require.Equal(t, SessionClosed, s.GetSystemIDStatus("sys-1").Status)
+	require.Equal(t, SessionClosed, s.GetSystemIDStatus().Status)
 }

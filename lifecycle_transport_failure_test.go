@@ -55,10 +55,9 @@ func TestLifecycleResponseWriteFailureBlocksOutboundTraffic(t *testing.T) {
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	queued := pdu.NewSubmitSM()
-	trx := newTransceivable(NewConnection(raw), Settings{ReadTimeout: time.Hour,
-		OnAllPDU: func(request pdu.PDU) (pdu.PDU, bool) { return request.GetResponse(), true },
+	trx := newTransceivable(NewConnection(raw), Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour,
 		OnSubmitError: func(p pdu.PDU, err error) {
-			if p.GetHeader().CommandID == data.DELIVER_SM_RESP {
+			if p.GetHeader().CommandID == data.GENERIC_NACK {
 				close(responseError)
 				<-release
 				return
@@ -68,8 +67,9 @@ func TestLifecycleResponseWriteFailureBlocksOutboundTraffic(t *testing.T) {
 	}, nil)
 	trx.start()
 	t.Cleanup(func() { unblock(); _ = peer.Close(); _ = trx.Close() })
-	request := pdu.NewDeliverSM()
-	receiveLifecycleWrite(t, peer, receiveLifecycleMarshal(t, request))
+	// An intact unknown command triggers a nonterminal synchronous reply.
+	// Close-after-response would already have stopped admission before Write.
+	receiveLifecycleWrite(t, peer, receiveLifecycleHeader(0x12345, 42, nil))
 	lifecycleWait(t, responseError)
 	// The reader cannot start shutdown until its error callback returns. The
 	// failed transport itself must reject the independent outbound worker.

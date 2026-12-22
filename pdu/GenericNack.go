@@ -21,7 +21,7 @@ type GenericNack struct {
 // NewGenericNack returns new GenericNack PDU.
 func NewGenericNack() PDU {
 	c := &GenericNack{
-		base: newBase(),
+		base: newEmptyBase(),
 	}
 	c.CommandID = data.GENERIC_NACK
 	return c

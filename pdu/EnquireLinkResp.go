@@ -12,7 +12,7 @@ type EnquireLinkResp struct {
 // NewEnquireLinkResp returns EnquireLinkResp.
 func NewEnquireLinkResp() PDU {
 	c := &EnquireLinkResp{
-		base: newBase(),
+		base: newEmptyBase(),
 	}
 	c.CommandID = data.ENQUIRE_LINK_RESP
 	return c

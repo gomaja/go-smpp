@@ -20,11 +20,11 @@ type recoveryBudgetStore struct {
 	deletes         atomic.Int32
 }
 
-func (s *recoveryBudgetStore) Set(ctx context.Context, request Request) error {
+func (s *recoveryBudgetStore) Reserve(ctx context.Context, request Request) error {
 	if s.admissionOutage.Load() {
 		return errors.New("reservation unavailable")
 	}
-	return s.DefaultStore.Set(ctx, request)
+	return s.DefaultStore.Reserve(ctx, request)
 }
 
 func (s *recoveryBudgetStore) Delete(ctx context.Context, request Request) (bool, error) {
@@ -39,18 +39,18 @@ func (s *recoveryBudgetStore) Delete(ctx context.Context, request Request) (bool
 	return s.DefaultStore.Delete(ctx, request)
 }
 
-func (s *recoveryBudgetStore) Get(ctx context.Context, sequence int32) (Request, bool) {
+func (s *recoveryBudgetStore) Get(ctx context.Context, sequence RequestKey) (Request, bool, error) {
 	s.gets.Add(1)
 	if s.getAllTimeout.Load() {
 		<-ctx.Done()
-		return Request{}, false
+		return Request{}, false, ctx.Err()
 	}
 	if blocked := s.getTimeout.Load(); blocked == -1 {
-		s.getTimeout.CompareAndSwap(-1, sequence)
+		s.getTimeout.CompareAndSwap(-1, sequence.Sequence)
 	}
-	if s.getTimeout.Load() == sequence {
+	if s.getTimeout.Load() == sequence.Sequence {
 		<-ctx.Done()
-		return Request{}, false
+		return Request{}, false, ctx.Err()
 	}
 	return s.DefaultStore.Get(ctx, sequence)
 }
@@ -85,7 +85,7 @@ func TestWindowCloseFlushBoundsStoreTimeWithoutLosingCompletions(t *testing.T) {
 		if err := out.rememberRequest(request); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.Set(context.Background(), request); err != nil {
+		if err := store.Reserve(context.Background(), request); err != nil {
 			t.Fatal(err)
 		}
 		if !out.beginTransmission(request) {

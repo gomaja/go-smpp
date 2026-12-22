@@ -101,7 +101,7 @@ func TestServerOptionalDeliveryRequiresCompatibleSession(t *testing.T) {
 	bindPipe(t, c, pdu.Transceiver, 0x33)
 	await(t, func() bool { return len(srv.GetSystemIDStatus("sys")) == 1 })
 	var versionErr *UnsupportedOptionalParametersError
-	if err := srv.SubmitToSystemID(context.Background(), "sys", payloadDelivery()); !errors.As(err, &versionErr) || versionErr.Stripped || versionErr.SystemID != "sys" || versionErr.InterfaceVersion != 0x33 {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", payloadDelivery()); !errors.As(err, &versionErr) || versionErr.Stripped || versionErr.SystemID != "sys" || versionErr.InterfaceVersion != 0x33 {
 		t.Fatalf("optional delivery version error: %v", err)
 	}
 	assertNoWire(t, c)
@@ -116,7 +116,7 @@ func TestServerOptionalDeliveryPrefersCompatibleSession(t *testing.T) {
 	bindPipe(t, modern, pdu.Transceiver, 0x34)
 	await(t, func() bool { return len(srv.GetSystemIDStatus("sys")) == 2 })
 	for range 20 {
-		if err := srv.SubmitToSystemID(context.Background(), "sys", payloadDelivery()); err != nil {
+		if _, err := srv.SubmitToSystemID(context.Background(), "sys", payloadDelivery()); err != nil {
 			t.Fatal(err)
 		}
 		raw := readWire(t, modern)
@@ -181,26 +181,27 @@ func TestServerSubmitContextCancellation(t *testing.T) {
 	bindPipe(t, c, pdu.Transceiver, 0x34)
 	await(t, func() bool { return len(srv.GetSystemIDStatus("sys")) == 1 })
 	api, ok := any(srv).(interface {
-		SubmitToSystemID(context.Context, string, pdu.PDU) error
+		SubmitToSystemID(context.Context, string, pdu.PDU) (ServerSessionInfo, error)
 	})
 	if !ok {
 		t.Fatal("server has no context-aware submit")
 	}
-	if err := api.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
-		t.Fatal(err)
-	}
-	if err := api.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
-		t.Fatal(err)
+	// One active write and a full default queue.
+	for range 65 {
+		if _, err := api.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	if err := api.SubmitToSystemID(ctx, "sys", pdu.NewDeliverSM()); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := api.SubmitToSystemID(ctx, "sys", pdu.NewDeliverSM()); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("blocked queue cancellation: %v", err)
 	}
 	// Cancelled input must not be queued even if capacity becomes available.
-	readWire(t, c)
-	readWire(t, c)
-	if err := api.SubmitToSystemID(ctx, "sys", pdu.NewDeliverSM()); !errors.Is(err, context.DeadlineExceeded) {
+	for range 65 {
+		readWire(t, c)
+	}
+	if _, err := api.SubmitToSystemID(ctx, "sys", pdu.NewDeliverSM()); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expired context accepted: %v", err)
 	}
 	assertNoWire(t, c)
@@ -324,18 +325,18 @@ func TestServerRejectsNilPDU(t *testing.T) {
 	c := pipeDial(t, l)
 	bindPipe(t, c, pdu.Transceiver, 0x34)
 	await(t, func() bool { return len(srv.GetSystemIDStatus("sys")) == 1 })
-	if err := srv.SubmitToSystemID(context.Background(), "sys", nil); err == nil {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", nil); err == nil {
 		t.Fatal("nil PDU accepted")
 	}
 	var typedNil *pdu.DeliverSM
-	if err := srv.SubmitToSystemID(context.Background(), "sys", typedNil); err == nil {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", typedNil); err == nil {
 		t.Fatal("typed nil PDU accepted")
 	}
 }
 
 func TestServerZeroValueSubmit(t *testing.T) {
 	var srv Server
-	if err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); !errors.Is(err, ErrServerNotInitialized) {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); !errors.Is(err, ErrServerNotInitialized) {
 		t.Fatalf("zero server submit: %v", err)
 	}
 }

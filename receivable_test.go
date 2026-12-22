@@ -33,7 +33,7 @@ func TestReceive(t *testing.T) {
 			OnClosed: func(state State) {
 				t.Log(state)
 			},
-		}, 5*time.Second)
+		}, WithRebindPolicy(RebindPolicy{InitialDelay: time.Millisecond}))
 	require.Nil(t, err)
 	require.NotNil(t, receiver)
 	defer func() {

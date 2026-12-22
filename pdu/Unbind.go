@@ -12,9 +12,11 @@ type Unbind struct {
 }
 
 // NewUnbind returns Unbind PDU.
-func NewUnbind() PDU {
+func NewUnbind() PDU { return newUnbind(newBase()) }
+
+func newUnbind(initial base) PDU {
 	c := &Unbind{
-		base: newBase(),
+		base: initial,
 	}
 	c.CommandID = data.UNBIND
 	return c

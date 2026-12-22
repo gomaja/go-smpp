@@ -47,17 +47,17 @@ func TestLifecycleCloseFromOtherSessionCallbackJoins(t *testing.T) {
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	defer unblock()
-	b, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return connB, nil }}, Settings{
+	b, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return connB, nil }}, Settings{SubmitQueueSize: 1,
 		ReadTimeout: time.Hour, OnClosed: func(State) { close(entered); <-release },
-	}, 0)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	clientA, peerA := net.Pipe()
 	defer func() { _ = peerA.Close() }()
-	a, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(clientA), nil }}, Settings{
+	a, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(clientA), nil }}, Settings{SubmitQueueSize: 1,
 		ReadTimeout: time.Hour, OnPDU: func(pdu.PDU, bool) { _ = b.Close(); close(returned) },
-	}, 0)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,9 +75,9 @@ func TestSessionLifecycleCloseFromOwnCallback(t *testing.T) {
 	done := make(chan struct{})
 	var s *Session
 	var err error
-	s, err = NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, Settings{
+	s, err = NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, Settings{SubmitQueueSize: 1,
 		ReadTimeout: time.Hour, OnPDU: func(pdu.PDU, bool) { _ = s.Close(); close(done) },
-	}, 0)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestLifecycleCloseFromOtherConnectionCallbackJoins(t *testing.T) {
 			var releaseOnce sync.Once
 			unblock := func() { releaseOnce.Do(func() { close(release) }) }
 			defer unblock()
-			settings := Settings{ReadTimeout: time.Hour, OnClosed: func(State) { close(entered); <-release }}
+			settings := Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour, OnClosed: func(State) { close(entered); <-release }}
 			var closeTarget func() error
 			frame := "(*transceivable).closing("
 			switch direction {
@@ -116,7 +116,7 @@ func TestLifecycleCloseFromOtherConnectionCallbackJoins(t *testing.T) {
 			}
 			client, peer := net.Pipe()
 			defer func() { _ = peer.Close() }()
-			a := newTransceivable(NewConnection(client), Settings{ReadTimeout: time.Hour,
+			a := newTransceivable(NewConnection(client), Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour,
 				OnPDU: func(pdu.PDU, bool) { _ = closeTarget(); close(returned) },
 			}, nil)
 			a.start()
@@ -182,7 +182,7 @@ func TestServerLifecycleStopFromOtherSessionCallbackJoins(t *testing.T) {
 			lifecycleWait(t, entered)
 			client, peer := net.Pipe()
 			defer func() { _ = peer.Close() }()
-			c, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, Settings{
+			c, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, Settings{SubmitQueueSize: 1,
 				ReadTimeout: time.Hour, OnPDU: func(pdu.PDU, bool) {
 					if accountOnly {
 						srv.StopSystemID("sys")
@@ -191,7 +191,7 @@ func TestServerLifecycleStopFromOtherSessionCallbackJoins(t *testing.T) {
 					}
 					close(returned)
 				},
-			}, 0)
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -223,7 +223,7 @@ func TestSessionLifecycleCloseSendsUnbind(t *testing.T) {
 			ids = append(ids, p.GetHeader().CommandID)
 		}
 	}()
-	s, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, Settings{ReadTimeout: time.Hour}, 0)
+	s, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +245,7 @@ func TestLifecycleTransmitterCloseSendsUnbind(t *testing.T) {
 	defer func() { _ = peer.Close() }()
 	got := make(chan pdu.PDU, 1)
 	go func() { p, _ := pdu.Parse(peer); got <- p }()
-	writer := newTransmittable(NewConnection(client), Settings{}, nil)
+	writer := newTransmittable(NewConnection(client), Settings{SubmitQueueSize: 1}, nil)
 	writer.start()
 	if err := writer.close(ExplicitClosing); err != nil {
 		t.Fatal(err)
@@ -264,9 +264,9 @@ func TestSessionLifecycleExplicitCloseNotifiesWithAutoRebind(t *testing.T) {
 	conn, cleanup := newPipePair()
 	defer cleanup()
 	var states []State
-	s, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, Settings{
+	s, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, Settings{SubmitQueueSize: 1,
 		ReadTimeout: time.Hour, OnClosed: func(state State) { states = append(states, state) },
-	}, time.Second)
+	}, WithRebindPolicy(RebindPolicy{InitialDelay: time.Second}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +281,7 @@ func TestSessionLifecycleExplicitCloseNotifiesWithAutoRebind(t *testing.T) {
 func TestSessionLifecycleCloseBoundsIdleUnbind(t *testing.T) {
 	client, peer := net.Pipe()
 	defer func() { _ = peer.Close() }()
-	s, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, Settings{ReadTimeout: time.Hour}, 0)
+	s, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return NewConnection(client), nil }}, Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}

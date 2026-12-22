@@ -1,63 +1,58 @@
 package gosmpp
 
 import (
+	"context"
 	"io"
 	"time"
 
 	"github.com/gomaja/go-smpp/pdu"
 )
 
-// Transceiver interface.
-type Transceiver interface {
-	io.Closer
-	// Submit queues a PDU. With request tracking, an outstanding sequence returns
-	// ErrSequenceInUse before queueing. A full queue on this connection's own
-	// writer callback, or a queue wait that would complete an instance wait
-	// cycle, returns ErrSubmitQueueFull instead of blocking.
-	// Application PDUs wait for window admission; a library-worker callback
-	// receives ErrSubmitQueueFull instead of waiting for a full window.
-	Submit(pdu.PDU) error
-	SystemID() string
-}
-
-// Transmitter interface.
-type Transmitter interface {
-	io.Closer
-	// Submit queues a PDU. With request tracking, an outstanding sequence returns
-	// ErrSequenceInUse before queueing. A full queue on this connection's own
-	// writer callback, or a queue wait that would complete an instance wait
-	// cycle, returns ErrSubmitQueueFull instead of blocking.
-	// Application PDUs wait for window admission; a library-worker callback
-	// receives ErrSubmitQueueFull instead of waiting for a full window.
-	Submit(pdu.PDU) error
-	SystemID() string
-}
-
-// Receiver interface.
 type Receiver interface {
 	io.Closer
 	SystemID() string
+	SessionID() SessionID
+	PeerCapabilities() PeerCapabilities
+	Stats() MetricsSnapshot
+}
+
+type Transmitter interface {
+	Receiver
+	Submit(pdu.PDU) error
+	SubmitContext(context.Context, pdu.PDU) error
+	TrySubmit(pdu.PDU) error
+	Request(context.Context, pdu.PDU) (pdu.PDU, error)
+	NextSequence() (int32, error)
+}
+
+type Transceiver interface{ Transmitter }
+
+type KeepaliveSettings struct {
+	Interval      time.Duration
+	ResponseLimit time.Duration
+	MaxMissed     int
+	IdleOnly      bool
 }
 
 // Settings for TX (transmitter), RX (receiver), TRX (transceiver).
 type Settings struct {
-	// ReadTimeout is timeout for reading PDU from SMSC.
-	// A non-positive value clears the underlying read deadline.
-	// NewSession requires ReadTimeout > max(0, EnquireLink) to detect
-	// connection failure; server accounts may disable the deadline.
-	ReadTimeout time.Duration
-
-	// WriteTimeout is timeout for submitting PDU.
-	WriteTimeout time.Duration
-
-	// EnquireLink periodically sends an untracked EnquireLink to SMSC, independent
-	// of request-store availability. Its response uses OnUnexpectedPduResponse
-	// with window tracking enabled. It retires the previous unanswered written
-	// application enquiry; cleanup failures reach OnReceivingError.
-	// The duration must not be smaller than 1 minute.
-	//
-	// Zero duration disables auto enquire link.
-	EnquireLink time.Duration
+	ReadTimeout, WriteTimeout time.Duration
+	Keepalive                 KeepaliveSettings
+	Rebind                    RebindPolicy
+	Observability             Observability
+	SubmitQueueSize           int           // Zero selects 64 frames.
+	MaxPendingBytes           int64         // Zero disables the byte limit.
+	MaxInFlightRequests       int           // Native Request capacity without a store. Zero uses the cleanup limit.
+	MaxUnresolvedRequests     int           // Zero selects 1024 cleanup identities.
+	ReadBufferSize            int           // Zero selects 16 KiB.
+	CleanupTimeout            time.Duration // Zero uses StoreAccessTimeOut.
+	SequenceMode              SequenceMode
+	// NewSequenceGenerator creates a fresh allocator per connection, including bind.
+	NewSequenceGenerator func() SequenceGenerator
+	SequenceHighWater    int32
+	metrics              *metrics
+	tick                 <-chan time.Time
+	now                  func() time.Time
 
 	// OnPDU handles received PDU from SMSC.
 	//
@@ -120,7 +115,7 @@ type WindowedRequestTracking struct {
 
 	// OnExpectedPduResponse handles expected PDU response from SMSC.
 	// Only triggered for a transmitted request found in the window cache.
-	// Automatic keepalives are untracked and use OnUnexpectedPduResponse.
+	// Automatic keepalives are handled internally.
 	//
 	// Handle is optional
 	// If not set, response will be dropped
@@ -157,7 +152,7 @@ type WindowedRequestTracking struct {
 	// Set the time duration to expire a request sent to the SMSC
 	//
 	// Zero duration disables pdu expire check, and the cache may fill up over time with expired PDU request
-	// Recommended: equal or less to the value set in ReadTimeout + EnquireLink
+	// Recommended: equal or less to the value set in ReadTimeout + Keepalive.Interval
 	PduExpireTimeOut time.Duration
 
 	// The time period between each check of the expired PDU in the cache
@@ -169,9 +164,9 @@ type WindowedRequestTracking struct {
 
 	// The maximum number of written, unanswered application requests. Pending
 	// reservations do not count. Application EnquireLink bypasses this capacity
-	// limit; the writer retires its previous unanswered written enquiry. Automatic
-	// enquiries are untracked. Retirement produces no response, expiry or close
-	// completion callback. A session retains at most 1024 uncertain cleanup
+	// limit; the writer retires its previous unanswered written enquiry. Housekeeping
+	// probes use a separate slot. Retirement produces no response, expiry or close
+	// completion callback. By default a session retains at most 1024 uncertain cleanup
 	// identities; healthy pending admissions do not count toward this bound.
 	// Further tracked work returns ErrRequestCleanupFull until cleanup progresses.
 	// Application queue admission also holds at most this many permits until
@@ -179,8 +174,7 @@ type WindowedRequestTracking struct {
 	// Sessions sharing a store share capacity; checks are advisory across
 	// concurrent writers and during backend metadata failures.
 	//
-	// Maximum value is 255
-	MaxWindowSize uint8
+	MaxWindowSize int
 
 	// if enabled, EnquireLink and Unbind request will be responded to automatically
 	EnableAutoRespond bool

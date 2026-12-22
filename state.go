@@ -1,5 +1,9 @@
 package gosmpp
 
+import "fmt"
+
+var _ fmt.Stringer = State(0)
+
 const (
 	Alive int32 = iota
 	Closed
@@ -29,11 +33,12 @@ const (
 
 	// UnbindClosing indicates Receiver got unbind request from SMSC and closed due to this request.
 	UnbindClosing
+	handlerClosing
 )
 
 // String interface.
-func (s *State) String() string {
-	switch *s {
+func (s State) String() string {
+	switch s {
 	case ExplicitClosing:
 		return "ExplicitClosing"
 
@@ -50,6 +55,6 @@ func (s *State) String() string {
 		return "UnbindClosing"
 
 	default:
-		return ""
+		return fmt.Sprintf("State(%d)", s)
 	}
 }

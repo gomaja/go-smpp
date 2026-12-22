@@ -49,7 +49,7 @@ func TestServerIdleHandshakeAllocationBound(t *testing.T) {
 	finished := make(chan error, count)
 	var releaseOnce sync.Once
 	srv := NewServer(ServerSettings{BindTimeout: time.Minute})
-	sessions := make([]*serverSession, count)
+	sessions := make([]*ServerSession, count)
 	for i := range sessions {
 		conn := &idleHandshakeConn{handshakeConn: &handshakeConn{Reader: bytes.NewReader(nil)}, entered: reading, release: release}
 		go func() {
@@ -106,7 +106,7 @@ func TestConnectionLazyReaderPreservesReadAhead(t *testing.T) {
 		t.Fatalf("first buffered read: %x, %v", first, err)
 	}
 	reader := conn.reader
-	if reader == nil || reader.Size() != 128<<10 || reader.Buffered() != len(wire)-1 {
+	if reader == nil || reader.Size() != 16<<10 || reader.Buffered() != len(wire)-1 {
 		t.Fatal("first buffered read did not retain read-ahead bytes")
 	}
 	got := make([]byte, len(wire)-1)

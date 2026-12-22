@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,15 +39,6 @@ func (e *UnsupportedOptionalParametersError) Error() string {
 	return fmt.Sprintf("system ID %q: interface version %#x cannot receive optional parameters (stripped=%t)", e.SystemID, e.InterfaceVersion, e.Stripped)
 }
 
-// ServerSessionInfo identifies the bound session that supplied an application PDU.
-type ServerSessionInfo struct {
-	SystemID         string
-	BindingType      pdu.BindingType
-	InterfaceVersion byte
-	LocalAddr        net.Addr
-	RemoteAddr       net.Addr
-}
-
 // ServerPDUHandler handles an application PDU permitted in the session's bind state.
 // SMPP v3.4 §§2.5–2.6 and v5 §2.4 restrict inbound data_sm to TX/TRX
 // and inbound data_sm_resp to RX/TRX.
@@ -59,14 +49,23 @@ type ServerPDUHandler func(ServerSessionInfo, pdu.PDU) (resp pdu.PDU, closeBind 
 
 // ServerSettings configures an SMSC listener and its bind exchange.
 type ServerSettings struct {
+	Observability        Observability
+	TLSHandshakeTimeout  time.Duration
+	UnbindTimeout        time.Duration
+	Limits               ServerLimits
+	DefaultSessionLimits SessionLimits
+	BindAuthorizer       BindAuthorizer
+	SessionSelector      SessionSelector
+	OnSessionBound       func(*ServerSession)
+	OnSessionClosed      func(ServerSessionCloseEvent)
 	// Address is the TCP listen address.
 	Address string
 	// SystemID identifies this SMSC; it may contain at most 15 octets, without NUL.
 	SystemID string
 	// TLSConfig optionally enables TLS on the listener.
 	TLSConfig *tls.Config
-	// BindTimeout bounds the entire bind exchange; non-positive uses DefaultBindTimeout.
-	// Enquiries, generic nacks and intact unknown commands share a limit of eight
+	// BindTimeout bounds the entire bind exchange; zero uses DefaultBindTimeout.
+	// Enquiries, generic nacks and intact unknown commands default to eight
 	// pre-bind messages; none extends the deadline. Unknown commands receive a nack.
 	BindTimeout time.Duration
 	// OnError receives bind, accept and bound I/O errors without passwords.
@@ -83,10 +82,15 @@ type ServerSettings struct {
 const DefaultBindTimeout = 30 * time.Second
 
 // SystemIDConfig configures an ESME account. Empty BindingTypes allows TX, RX
-// and TRX; zero MaxSessions is unlimited. Non-positive timeouts disable deadlines.
+// and TRX; zero MaxSessions is unlimited. Negative timeouts are invalid.
 // OnPDU handles traffic other than enquire_link, unbind and repeated binds.
 // Callbacks must return for external Stop and StopSystemID calls to finish.
 type SystemIDConfig struct {
+	UnbindTimeout   time.Duration
+	Limits          SessionLimits
+	SessionSelector SessionSelector               `json:"-"`
+	OnSessionBound  func(*ServerSession)          `json:"-"`
+	OnSessionClosed func(ServerSessionCloseEvent) `json:"-"`
 	// SystemID is the required, non-empty ESME account identifier.
 	SystemID string
 	// Password is compared against the bind password in constant time.
@@ -95,20 +99,14 @@ type SystemIDConfig struct {
 	BindingTypes []pdu.BindingType
 	// MaxSessions limits bound sessions and reserved handshakes; zero is unlimited.
 	MaxSessions int
-	// ReadTimeout bounds idle reads; non-positive disables the deadline.
+	// ReadTimeout bounds idle reads; zero disables the deadline.
 	ReadTimeout time.Duration
-	// WriteTimeout bounds each write; non-positive disables the deadline.
+	// WriteTimeout bounds each write. Zero uses a bounded fallback for replies.
 	WriteTimeout time.Duration
-	// EnquireLink is the server keep-alive interval; non-positive disables it.
-	EnquireLink time.Duration
+	// Keepalive configures bound connections for this account.
+	Keepalive KeepaliveSettings
 	// OnPDU handles application PDUs, optionally responding and then closing.
 	OnPDU ServerPDUHandler `json:"-"`
-}
-
-type credentials struct {
-	config SystemIDConfig
-	// Includes reserved handshakes until their connection goroutine exits.
-	currentSession int
 }
 
 // Server accepts and manages SMPP v3.4 ESME sessions.
@@ -116,28 +114,43 @@ type credentials struct {
 // NewServer is required. A zero Server's error-returning methods report
 // ErrServerNotInitialized; accessors return empty values and shutdown is a no-op.
 type Server struct {
-	callbacks callbackScope
-	settings  ServerSettings
-	mu        sync.Mutex
-	listener  net.Listener
-	started   bool
-	stopped   bool
-	stopDone  chan struct{}
-	wg        sync.WaitGroup
-	ctx       context.Context
-	cancel    context.CancelFunc
-	active    atomic.Bool
-	credStore map[string]*credentials
-	sessions  map[string]map[*serverSession]struct{}
+	metrics      metrics
+	callbacks    callbackScope
+	settings     ServerSettings
+	authSlots    chan struct{}
+	revoked      map[string]bool
+	sessionsByID map[SessionID]*ServerSession
+	mu           sync.Mutex
+	listener     net.Listener
+	started      bool
+	stopped      bool
+	stopDone     chan struct{}
+	wg           sync.WaitGroup
+	ctx          context.Context
+	cancel       context.CancelFunc
+	active       atomic.Bool
+	credStore    map[string]*accountState
+	sessions     map[string][]*ServerSession
 	// Tracks both handshaking and bound connections until cleanup completes.
-	connections map[*serverSession]struct{}
+	connections map[*ServerSession]struct{}
 }
 
 // NewServer creates a server without opening its listener.
 func NewServer(settings ServerSettings) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Server{settings: settings, ctx: ctx, cancel: cancel, stopDone: make(chan struct{}),
-		credStore: make(map[string]*credentials), sessions: make(map[string]map[*serverSession]struct{}), connections: make(map[*serverSession]struct{})}
+	var authSlots chan struct{}
+	if settings.Limits.MaxConcurrentAuth > 0 {
+		authSlots = make(chan struct{}, settings.Limits.MaxConcurrentAuth)
+	}
+	return &Server{
+		settings: settings, authSlots: authSlots, ctx: ctx, cancel: cancel,
+		stopDone:     make(chan struct{}),
+		revoked:      make(map[string]bool),
+		sessionsByID: make(map[SessionID]*ServerSession),
+		credStore:    make(map[string]*accountState),
+		sessions:     make(map[string][]*ServerSession),
+		connections:  make(map[*ServerSession]struct{}),
+	}
 }
 
 // StartSystemID registers an ESME account, rejecting invalid or duplicate settings.
@@ -145,65 +158,29 @@ func (srv *Server) StartSystemID(config SystemIDConfig) error {
 	if srv.ctx == nil {
 		return ErrServerNotInitialized
 	}
-	if config.SystemID == "" {
-		return errors.New("system ID is required")
+	if err := srv.settings.validate(); err != nil {
+		return err
 	}
-	if config.MaxSessions < 0 {
-		return errors.New("MaxSessions must not be negative")
+	if err := config.validate(); err != nil {
+		return err
 	}
-	if config.ReadTimeout > 0 && config.EnquireLink >= config.ReadTimeout {
-		return errors.New("EnquireLink must be less than ReadTimeout")
-	}
-	for _, bt := range config.BindingTypes {
-		switch bt {
-		case pdu.Transmitter, pdu.Receiver, pdu.Transceiver:
-		default:
-			return fmt.Errorf("unknown binding type %d", bt)
-		}
-	}
-	config.BindingTypes = append([]pdu.BindingType(nil), config.BindingTypes...)
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
 	if srv.stopped {
-		return errors.New("server is stopped")
+		return ErrServerClosed
 	}
 	if _, ok := srv.credStore[config.SystemID]; ok {
 		return fmt.Errorf("systemID %v is already started", config.SystemID)
 	}
-	srv.credStore[config.SystemID] = &credentials{config: config}
+	srv.credStore[config.SystemID] = &accountState{config: config.detached(), generation: 1}
+	delete(srv.revoked, config.SystemID)
 	return nil
 }
 
-// StopSystemID removes an account and closes its bound and reserved connections.
-// External callers wait for their workers and callbacks. Inside this server's
-// callback, or when joining would complete a wait cycle between instances, it
-// initiates shutdown and returns; remaining callbacks can run during cleanup.
-// One-way calls from another instance join. Application goroutines are external
-// and their waits are not tracked. A subsequent external call joins completion.
-// Cycle detection includes all workers in the Server. Stopping one account can
-// therefore return conservatively when another account forms a Server wait cycle.
+// StopSystemID revokes an account and joins its connections outside callback cycles.
 func (srv *Server) StopSystemID(systemID string) {
-	if srv.ctx == nil {
-		return
-	}
-	srv.mu.Lock()
-	delete(srv.credStore, systemID)
-	var sessions []*serverSession
-	for s := range srv.connections {
-		if s.systemID == systemID {
-			sessions = append(sessions, s)
-		}
-	}
-	// Remove visibility immediately; cleanup still owns each reserved slot.
-	delete(srv.sessions, systemID)
-	srv.mu.Unlock()
-	for _, s := range sessions {
-		s.abort()
-	}
-	for _, s := range sessions {
-		if !joinCallbackScope(&srv.callbacks, s.finished) {
-			return
-		}
+	if systemID != "" {
+		_ = srv.UpdateSystemID(SystemIDConfig{SystemID: systemID}, AccountUpdateRevoke)
 	}
 }
 
@@ -214,6 +191,9 @@ func (srv *Server) Start() error {
 	}
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
+	if err := srv.settings.validate(); err != nil {
+		return err
+	}
 	if srv.started || srv.stopped {
 		return errors.New("server already started or stopped")
 	}
@@ -261,33 +241,72 @@ func (srv *Server) Stop() {
 	if srv.ctx == nil {
 		return
 	}
-	srv.mu.Lock()
-	if srv.stopped {
-		srv.mu.Unlock()
-		joinCallbackScope(&srv.callbacks, srv.stopDone)
-		return
+	srv.stop(false)
+	joinCallbackScope(&srv.callbacks, srv.stopDone)
+}
+
+// Shutdown drains published sessions concurrently. Expiry interrupts the
+// remaining transports. A later Stop joins any callbacks still running.
+func (srv *Server) Shutdown(ctx context.Context) error {
+	if srv.ctx == nil {
+		return ErrServerNotInitialized
 	}
+	if isNil(ctx) {
+		return errors.New("nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		srv.stop(false)
+		return err
+	}
+	srv.stop(true)
+	if ctx.Done() == nil {
+		joinCallbackScope(&srv.callbacks, srv.stopDone)
+		return nil
+	}
+	// Keep the caller's dependency edge on the actual callback goroutine.
+	done := make(chan struct{})
+	var shutdownErr error
+	go func() {
+		defer close(done)
+		select {
+		case <-srv.stopDone:
+		case <-ctx.Done():
+			shutdownErr = ctx.Err()
+			srv.stop(false)
+		}
+	}()
+	if !joinCallbackScope(&srv.callbacks, done) {
+		return nil
+	}
+	return shutdownErr
+}
+
+func (srv *Server) stop(graceful bool) {
+	srv.mu.Lock()
+	first := !srv.stopped
 	srv.stopped = true
 	srv.active.Store(false)
-	srv.cancel()
 	ln := srv.listener
-	sessions := make([]*serverSession, 0, len(srv.connections))
+	var abort []*ServerSession
 	for s := range srv.connections {
-		sessions = append(sessions, s)
+		s.beginCloseLocked(CloseReasonServerShutdown, ErrServerClosed, graceful && s.published)
+		if !graceful || !s.published {
+			abort = append(abort, s)
+		}
 	}
 	srv.mu.Unlock()
-	if ln != nil {
-		_ = ln.Close()
+	if first {
+		srv.cancel()
+		if ln != nil {
+			_ = ln.Close()
+		}
 	}
-	for _, s := range sessions {
+	for _, s := range abort {
 		s.abort()
 	}
-	go func() {
-		defer close(srv.stopDone)
-		defer registerCallbackWorker(&srv.callbacks)()
-		srv.wg.Wait()
-	}()
-	joinCallbackScope(&srv.callbacks, srv.stopDone)
+	if first {
+		go func() { srv.wg.Wait(); close(srv.stopDone) }()
+	}
 }
 
 const (
@@ -321,13 +340,22 @@ func (srv *Server) acceptLoop() {
 			continue
 		}
 		retryDelay = 0
-		sess := newServerSession(conn, srv)
+		srv.metrics.ConnectionsAccepted.Add(1)
 		srv.mu.Lock()
-		if srv.stopped {
+		limits := srv.settings.Limits
+		if srv.stopped || limits.MaxConnections > 0 && len(srv.connections) >= limits.MaxConnections ||
+			limits.MaxPendingBinds > 0 && srv.metrics.PendingBinds.Load() >= int64(limits.MaxPendingBinds) {
+			stopped := srv.stopped
 			srv.mu.Unlock()
 			_ = conn.Close()
-			return
+			if stopped {
+				return
+			}
+			srv.reportWorkerError(ErrServerLimitReached)
+			continue
 		}
+		sess := newServerSession(conn, srv)
+		srv.metrics.PendingBinds.Add(1)
 		srv.connections[sess] = struct{}{}
 		srv.wg.Add(1)
 		srv.mu.Unlock()
@@ -342,56 +370,52 @@ func (srv *Server) reportError(err error) {
 }
 
 func (srv *Server) reportWorkerError(err error) {
+	srv.settings.Observability.failure(0, err)
 	if srv.settings.OnError != nil {
 		invokeCallback(&srv.callbacks, func() { srv.settings.OnError(err) })
 	}
 }
 
-func (srv *Server) handleConnection(s *serverSession) {
+func (srv *Server) handleConnection(s *ServerSession) {
 	defer srv.wg.Done()
 	defer registerCallbackWorker(&srv.callbacks)()
-	defer func() {
-		s.close()
-		if trx := s.trx.Load(); trx != nil {
-			trx.stop(ExplicitClosing)
-			<-trx.done
+	defer s.finish()
+	srv.metrics.BindAttempts.Add(1)
+	err := s.handleBind()
+	if err == nil {
+		if e := s.startIO(); e != nil {
+			err = s.contextError(e)
 		}
-		srv.mu.Lock()
-		if s.account != nil {
-			s.account.currentSession--
-			s.account = nil
-		}
-		delete(srv.sessions[s.systemID], s)
-		if len(srv.sessions[s.systemID]) == 0 {
-			delete(srv.sessions, s.systemID)
-		}
-		delete(srv.connections, s)
-		srv.mu.Unlock()
-		close(s.finished)
-	}()
-	if err := s.handleBind(); err != nil {
+	}
+	if err == nil && !srv.addSession(s.systemID, s) {
+		err = ErrConnectionClosing
+	}
+	if err != nil {
+		srv.metrics.PendingBinds.Add(-1)
+		srv.metrics.BindFailed.Add(1)
+		s.observeBind(err)
 		if srv.active.Load() && !s.closing.Load() && !s.bindDiagnosticReported {
 			srv.reportWorkerError(err)
 		}
 		return
 	}
-	// The response must reach the wire before any I/O daemon starts, and a
-	// session must have running I/O before becoming visible to callers.
-	if err := s.startIO(); err != nil {
-		s.reportIOError(err)
-		return
-	}
-	if !srv.addSession(s.systemID, s) {
-		return
+	s.observeBind(nil)
+	s.notifyBound()
+	if !s.closing.Load() {
+		close(s.startGate)
 	}
 	<-s.done
+	if s.graceful {
+		s.unbind()
+	}
+	<-s.transportDone
 }
 
-func (srv *Server) addSession(systemID string, s *serverSession) bool {
+func (srv *Server) addSession(id string, s *ServerSession) bool {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
 	trx := s.trx.Load()
-	if srv.stopped || s.closed.Load() || trx == nil || !trx.isAlive() || s.account == nil || srv.credStore[systemID] != s.account {
+	if srv.stopped || s.closing.Load() || s.closed.Load() || trx == nil || !trx.isAlive() || s.account == nil || srv.credStore[id] != s.account {
 		return false
 	}
 	select {
@@ -399,107 +423,18 @@ func (srv *Server) addSession(systemID string, s *serverSession) bool {
 	default:
 		return false
 	}
-	if srv.sessions[systemID] == nil {
-		srv.sessions[systemID] = make(map[*serverSession]struct{})
-	}
-	srv.sessions[systemID][s] = struct{}{}
+	s.published = true
+	s.info.BoundAt = time.Now()
+	srv.sessions[id] = append(srv.sessions[id], s)
+	srv.sessionsByID[s.ID()] = s
+	srv.metrics.PendingBinds.Add(-1)
+	srv.metrics.BindSucceeded.Add(1)
+	srv.metrics.ActiveSessions.Add(1)
+	trx.settings.metrics.ConnectionsAccepted.Store(1)
+	trx.settings.metrics.BindAttempts.Store(1)
+	trx.settings.metrics.BindSucceeded.Store(1)
+	trx.settings.metrics.ActiveSessions.Store(1)
 	return true
-}
-
-// GetSystemIDStatus returns a snapshot of the system ID's bound sessions.
-func (srv *Server) GetSystemIDStatus(systemID string) []SystemIDStatus {
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
-	var statuses []SystemIDStatus
-	for s := range srv.sessions[systemID] {
-		status := SessionActive
-		if s.closed.Load() {
-			status = SessionClosed
-		}
-		statuses = append(statuses, SystemIDStatus{SystemID: s.systemID, LocalAddr: s.conn.LocalAddr(), RemoteAddr: s.conn.RemoteAddr(), Status: status, BindingType: s.bindingType})
-	}
-	return statuses
-}
-
-// SystemIDs returns a snapshot of system IDs with at least one bound session.
-func (srv *Server) SystemIDs() []string {
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
-	ids := make([]string, 0, len(srv.sessions))
-	for id := range srv.sessions {
-		ids = append(ids, id)
-	}
-	return ids
-}
-
-// SubmitToSystemID queues a PDU on an arbitrary live RX or TRX session.
-// A successful return means queued; asynchronous write errors go to OnError.
-// Optional parameters require a peer supporting v3.4. The context bounds waiting
-// for queue capacity, not delivery or the subsequent socket write.
-func (srv *Server) SubmitToSystemID(ctx context.Context, systemID string, p pdu.PDU) error {
-	if srv.ctx == nil {
-		return ErrServerNotInitialized
-	}
-	if p == nil || (reflect.ValueOf(p).Kind() == reflect.Pointer && reflect.ValueOf(p).IsNil()) {
-		return errors.New("cannot submit a nil PDU")
-	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("submit to system ID %q: %w", systemID, err)
-	}
-	needsOptional := hasOptionalParameters(p)
-	srv.mu.Lock()
-	var target *serverSession
-	var older *serverSession
-	for s := range srv.sessions[systemID] {
-		// SMPP v3.4 §2.2 and §4.6: SMSC delivery requires an RX or TRX bind.
-		if !s.closed.Load() && (s.bindingType == pdu.Receiver || s.bindingType == pdu.Transceiver) {
-			if needsOptional && s.interfaceVersion < data.SMPP_V34 {
-				older = s
-				continue
-			}
-			target = s
-			break
-		}
-	}
-	srv.mu.Unlock()
-	if target == nil {
-		if older != nil {
-			return &UnsupportedOptionalParametersError{SystemID: systemID, InterfaceVersion: older.interfaceVersion}
-		}
-		return ErrNoLiveSession
-	}
-	buf := pdu.NewBuffer(nil)
-	p.Marshal(buf)
-	if err := buf.Err(); err != nil {
-		return fmt.Errorf("submit to system ID %q: %w", systemID, pdu.NewEncodeError(p, err))
-	}
-	if err := target.trx.Load().SubmitContext(ctx, p); err != nil {
-		return fmt.Errorf("submit to system ID %q: %w", systemID, err)
-	}
-	return nil
-}
-
-type serverSession struct {
-	conn             net.Conn
-	connection       *Connection // One writer and retained reader for the whole exchange.
-	server           *Server
-	systemID         string
-	bindingType      pdu.BindingType
-	interfaceVersion byte
-	// Written and released under server.mu; retained across account replacement.
-	account  *credentials
-	config   SystemIDConfig
-	trx      atomic.Pointer[transceivable]
-	closed   atomic.Bool
-	closing  atomic.Bool // Intentional shutdown, distinct from an I/O failure.
-	done     chan struct{}
-	finished chan struct{}
-	// Written by the handshake worker before handleConnection resumes.
-	bindDiagnosticReported bool
-}
-
-func newServerSession(conn net.Conn, srv *Server) *serverSession {
-	return &serverSession{conn: conn, server: srv, done: make(chan struct{}), finished: make(chan struct{})}
 }
 
 func (srv *Server) bindTimeout() time.Duration {
@@ -509,44 +444,23 @@ func (srv *Server) bindTimeout() time.Duration {
 	return DefaultBindTimeout
 }
 
-func (s *serverSession) reserveSlot(br *pdu.BindRequest) (data.CommandStatusType, string) {
-	srv := s.server
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
-	account := srv.credStore[br.SystemID]
-	if srv.stopped || account == nil {
-		return data.ESME_RINVSYSID, "invalid system ID"
-	}
-	if !account.config.Password.Equal(br.Password) {
-		return data.ESME_RINVPASWD, "invalid password"
-	}
-	allowed := len(account.config.BindingTypes) == 0
-	for _, bt := range account.config.BindingTypes {
-		if bt == br.BindingType {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
-		return data.ESME_RBINDFAIL, "invalid binding type"
-	}
-	if account.config.MaxSessions > 0 && account.currentSession >= account.config.MaxSessions {
-		return data.ESME_RBINDFAIL, "max Sessions reached"
-	}
-	account.currentSession++
-	s.account = account
-	s.config = account.config
-	s.systemID = br.SystemID
-	s.bindingType = br.BindingType
-	s.interfaceVersion = br.InterfaceVersion
-	return data.ESME_ROK, ""
-}
-
-func (s *serverSession) handleBind() (bindErr error) {
-	if err := s.conn.SetDeadline(time.Now().Add(s.server.bindTimeout())); err != nil {
+func (s *ServerSession) handleBind() (bindErr error) {
+	deadline := time.Now().Add(s.server.bindTimeout())
+	ctx, cancel := context.WithDeadline(s.server.ctx, deadline)
+	defer cancel()
+	if err := s.conn.SetDeadline(deadline); err != nil {
 		return s.newServerBindError("set bind deadline", err)
 	}
+	if tc, ok := s.conn.(*tls.Conn); ok {
+		tlsCtx, stop := boundedContext(ctx, s.server.settings.TLSHandshakeTimeout)
+		err := tc.HandshakeContext(tlsCtx)
+		stop()
+		if err != nil {
+			return s.newServerBindError("TLS handshake failed", err)
+		}
+	}
 	s.connection = NewConnection(s.conn)
+	s.connection.id = s.id
 	// Bound Open-state work independently of the absolute bind deadline. The
 	// limit is local policy; SMPP specifies no pre-bind traffic count limit.
 	controls := 0
@@ -555,7 +469,7 @@ func (s *serverSession) handleBind() (bindErr error) {
 	defer func() {
 		// Permitted controls alone are not errors. Unknown commands and a
 		// terminal failure after controls get one summary instead of per-frame
-		// diagnostics. Include the rejected ninth control in these counts.
+		// diagnostics. Include the first rejected control in these counts.
 		if unknowns == 0 && (bindErr == nil || controls == 0) {
 			return
 		}
@@ -573,7 +487,11 @@ func (s *serverSession) handleBind() (bindErr error) {
 		s.server.reportWorkerError(s.newServerBindError(reason, bindErr))
 	}()
 	consumeControl := func() error {
-		if controls >= 8 {
+		limit := s.server.settings.Limits.MaxPreBindControls
+		if limit == 0 {
+			limit = 8
+		}
+		if controls >= limit {
 			return s.newServerBindError("pre-bind control message limit exceeded", nil)
 		}
 		controls++
@@ -584,7 +502,7 @@ func (s *serverSession) handleBind() (bindErr error) {
 		// Raw reads leave pipelined post-bind bytes on the socket. The retained
 		// Connection's buffered reader takes ownership only after binding.
 		frame := &frameReader{Reader: s.conn}
-		p, err := pdu.Parse(frame)
+		p, err := pdu.ParseWithLimit(frame, s.server.settings.Limits.MaxPDUSize)
 		if err != nil {
 			var decoded *pdu.DecodeError
 			if errors.As(err, &decoded) {
@@ -649,7 +567,7 @@ func (s *serverSession) handleBind() (bindErr error) {
 			return s.newServerBindError("first message is not bind request", errors.New("first message is not bind request"))
 		}
 	}
-	status, reason := s.reserveSlot(br)
+	status, reason := s.reserveSlot(ctx, br)
 	resp := br.GetResponse().(*pdu.BindResp)
 	// SMPP v3.4 §5.1.3: request command_status is unused. Derive the
 	// response status solely from local bind validation.
@@ -677,7 +595,7 @@ func (s *serverSession) handleBind() (bindErr error) {
 // SMPP v3.4 §§2.8, 4.3 and v5 §3.2.1.3 require header-only error
 // responses (https://smpp.org/SMPP_v3_4_Issue1_2.pdf,
 // https://smpp.org/SMPP_v5.pdf). No undecoded credentials are exposed.
-func (s *serverSession) writeBindErrorResponse(response pdu.PDU, status data.CommandStatusType, sequence int32, cause error) *ServerBindError {
+func (s *ServerSession) writeBindErrorResponse(response pdu.PDU, status data.CommandStatusType, sequence int32, cause error) *ServerBindError {
 	response.SetCommandStatus(status)
 	response.SetSequenceNumber(sequence)
 	_, writeErr := s.connection.WritePDU(headerOnlyResponse{response})
@@ -687,10 +605,10 @@ func (s *serverSession) writeBindErrorResponse(response pdu.PDU, status data.Com
 	return err
 }
 
-func (s *serverSession) newServerBindError(reason string, err error) *ServerBindError {
+func (s *ServerSession) newServerBindError(reason string, err error) *ServerBindError {
 	return &ServerBindError{LocalAddr: s.conn.LocalAddr(), RemoteAddr: s.conn.RemoteAddr(), summary: reason, Err: err}
 }
-func (s *serverSession) newDecodedServerBindError(br *pdu.BindRequest, status data.CommandStatusType, reason string, err error, sent bool) *ServerBindError {
+func (s *ServerSession) newDecodedServerBindError(br *pdu.BindRequest, status data.CommandStatusType, reason string, err error, sent bool) *ServerBindError {
 	e := s.newServerBindError(reason, err)
 	e.SystemID = br.SystemID
 	e.BindingType = br.BindingType
@@ -699,17 +617,20 @@ func (s *serverSession) newDecodedServerBindError(br *pdu.BindRequest, status da
 	e.ResponseSent = sent
 	return e
 }
-func (s *serverSession) contextError(err error) error {
+func (s *ServerSession) contextError(err error) error {
 	return fmt.Errorf("system ID %q remote %s: %w", s.systemID, s.conn.RemoteAddr(), err)
 }
 
-func (s *serverSession) reportIOError(err error) {
+func (s *ServerSession) reportIOError(err error) {
 	// Suppress transport-close errors caused by our own shutdown. A genuine
 	// write failure can precede close but reach its callback afterward.
-	if (s.closed.Load() || s.closing.Load()) && (errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, ErrConnectionClosing)) {
+	if s.closing.Load() && s.CloseReason() != CloseReasonTransportError && s.CloseReason() != CloseReasonProtocolError {
 		return
 	}
-	s.server.reportWorkerError(s.contextError(err))
+	// The receiver already emitted the error event with this session ID.
+	if h := s.server.settings.OnError; h != nil {
+		h(s.contextError(err))
+	}
 }
 
 // SubmitError identifies a PDU that could not be written, including queued
@@ -725,11 +646,15 @@ func (e *SubmitError) Error() string {
 }
 func (e *SubmitError) Unwrap() error { return e.Err }
 
-func (s *serverSession) reportSubmitError(p pdu.PDU, err error) {
-	s.server.reportWorkerError(s.contextError(&SubmitError{PDU: p, Err: err}))
+func (s *ServerSession) reportSubmitError(p pdu.PDU, err error) {
+	failure := s.contextError(&SubmitError{PDU: p, Err: err})
+	s.server.settings.Observability.failure(s.id, failure)
+	if h := s.server.settings.OnError; h != nil {
+		h(failure)
+	}
 }
 
-func (s *serverSession) reportResponseError(p pdu.PDU, err error) {
+func (s *ServerSession) reportResponseError(p pdu.PDU, err error) {
 	// A handler that stopped its account cannot respond afterward. Queued
 	// application submissions still go through reportSubmitError unconditionally.
 	if (s.closed.Load() || s.closing.Load()) && (errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, ErrConnectionClosing)) {
@@ -738,133 +663,29 @@ func (s *serverSession) reportResponseError(p pdu.PDU, err error) {
 	s.reportSubmitError(p, err)
 }
 
-func (s *serverSession) startIO() error {
-	if err := s.conn.SetDeadline(time.Time{}); err != nil {
-		return err
-	}
-	settings := Settings{ReadTimeout: s.config.ReadTimeout, WriteTimeout: s.config.WriteTimeout, EnquireLink: s.config.EnquireLink,
-		OnAllPDU: s.handlePDU,
-		OnReceivingError: func(err error) {
-			s.reportIOError(err)
-		},
-		OnSubmitError: func(p pdu.PDU, err error) {
-			s.reportSubmitError(p, err)
-			if !errors.Is(err, pdu.ErrEncode) && !errors.Is(err, ErrWindowsFull) {
-				s.close()
-			}
-		},
-		OnClosed: func(State) { s.close() }}
-	if s.connection == nil {
-		s.connection = NewConnection(s.conn)
-	}
-	trx := newTransceivable(s.connection, settings, nil)
-	trx.callbacks.parent = &s.server.callbacks
-	s.trx.Store(trx)
-	trx.start()
-	return nil
-}
-
-func (s *serverSession) handlePDU(p pdu.PDU) (pdu.PDU, bool) {
-	var response pdu.PDU
-	var closeBind bool
-	// SMPP v3.4 §§4.11, 4.2 and §5.1.3: housekeeping is independent
-	// of the application; an already-bound ESME receives ESME_RALYBND.
-	switch request := p.(type) {
-	case *pdu.EnquireLink:
-		response = request.GetResponse()
-	case *pdu.Unbind:
-		response = request.GetResponse()
-		closeBind = true
-	case *pdu.BindRequest:
-		r := request.GetResponse().(*pdu.BindResp)
-		r.CommandStatus = data.ESME_RALYBND
-		response = r
-	default:
-		if !s.permitsInbound(p) {
-			if !p.CanResponse() {
-				return nil, false
-			}
-			r := p.GetResponse()
-			r.SetCommandStatus(data.ESME_RINVBNDSTS)
-			response = headerOnlyResponse{r}
-		} else if s.config.OnPDU != nil {
-			info := ServerSessionInfo{SystemID: s.systemID, BindingType: s.bindingType, InterfaceVersion: s.interfaceVersion, LocalAddr: s.conn.LocalAddr(), RemoteAddr: s.conn.RemoteAddr()}
-			response, closeBind = s.config.OnPDU(info, p)
-		} else if p.CanResponse() {
-			response = p.GetResponse()
-			response.SetCommandStatus(data.ESME_RSYSERR)
-		}
-	}
-	if response != nil {
-		originalResponse := response
-		var err error
-		response, err = s.preparePDU(response)
-		// Write the response synchronously so unbind_resp reaches the peer before
-		// closing. The shared Connection serializes this with the write daemon.
-		trx := s.trx.Load()
-		if err == nil {
-			_, err = trx.conn.writePDUWithTimeout(response, s.config.WriteTimeout)
-		}
-		if err != nil {
-			s.reportResponseError(originalResponse, err)
-			if !errors.Is(err, pdu.ErrEncode) {
-				s.close()
-				return nil, false
-			}
-			// SMPP v3.4 §2.8 and v5 §3.2.1.3: a response that cannot be encoded
-			// is replaced by a header-only error reply, so the request is still
-			// answered. The handler's closeBind decision stands: the bind closes
-			// after the fallback is written when the handler asked for that.
-			if p.CanResponse() {
-				fallback := p.GetResponse()
-				fallback.SetCommandStatus(data.ESME_RSYSERR)
-				fallback.SetSequenceNumber(p.GetSequenceNumber())
-				if _, fallbackErr := trx.conn.writePDUWithTimeout(headerOnlyResponse{fallback}, s.config.WriteTimeout); fallbackErr != nil {
-					s.reportResponseError(fallback, fallbackErr)
-					s.close()
-					return nil, false
-				}
-			}
-		}
-	}
-	if closeBind {
-		s.closing.Store(true)
-		s.close()
-	}
-	return nil, false
-}
-
-// abort interrupts transport I/O even if another closer is already sending
-// TLS close_notify. Shutdown must not wait for an unresponsive peer to read it.
-func (s *serverSession) abort() {
-	s.closing.Store(true)
-	if conn, ok := s.conn.(*tls.Conn); ok {
-		_ = conn.NetConn().Close()
-	}
-	s.close()
-}
-
-func (s *serverSession) close() {
-	if s.closed.CompareAndSwap(false, true) {
-		_ = s.conn.Close()
-		close(s.done)
-	}
-}
-
-// SystemIDStatus describes a bound session at the instant it was inspected.
-type SystemIDStatus struct {
-	SystemID    string
-	LocalAddr   net.Addr
-	RemoteAddr  net.Addr
-	Status      SessionStatus
-	BindingType pdu.BindingType
-}
-
-func (s *serverSession) preparePDU(p pdu.PDU) (pdu.PDU, error) {
+func (s *ServerSession) preparePDU(p pdu.PDU) (pdu.PDU, error) {
 	// SMPP v3.4 §3.4 forbids sending optional parameters to older ESMEs,
 	// including application responses and server-originated delivery PDUs.
 	if p == nil || s.interfaceVersion >= data.SMPP_V34 {
 		return p, nil
+	}
+	// SMPP v3.4 §3.4 limits generated message IDs to eight octets for
+	// v3.3 and earlier. Truncation could collapse distinct submissions.
+	var id string
+	switch response := p.(type) {
+	case *pdu.SubmitSMResp:
+		id = response.MessageID
+	case *pdu.SubmitMultiResp:
+		id = response.MessageID
+	case *pdu.DeliverSMResp:
+		id = response.MessageID
+	case *pdu.DataSMResp:
+		id = response.MessageID
+	case *pdu.QuerySMResp:
+		id = response.MessageID
+	}
+	if len(id) > 8 {
+		return nil, pdu.NewEncodeError(p, errors.New("legacy message_id exceeds eight octets"))
 	}
 	if !hasOptionalParameters(p) {
 		return p, nil
@@ -891,7 +712,7 @@ func hasOptionalParameters(p pdu.PDU) bool {
 // data_sm and replace_sm require TX/TRX; data_sm_resp requires RX/TRX.
 // These directions are confirmed by v5 §2.4 Table 2-1. Housekeeping requests
 // are handled before this check.
-func (s *serverSession) permitsInbound(p pdu.PDU) bool {
+func (s *ServerSession) permitsInbound(p pdu.PDU) bool {
 	switch p.(type) {
 	case *pdu.SubmitSM, *pdu.SubmitMulti, *pdu.QuerySM, *pdu.CancelSM, *pdu.ReplaceSM, *pdu.DataSM:
 		return s.bindingType == pdu.Transmitter || s.bindingType == pdu.Transceiver
@@ -912,3 +733,6 @@ func (r headerOnlyResponse) Marshal(b *pdu.ByteBuffer) {
 	h.CommandLength = data.PDU_HEADER_SIZE
 	h.Marshal(b)
 }
+
+// Stats reports aggregate server counters across connections.
+func (srv *Server) Stats() MetricsSnapshot { return srv.metrics.snapshot() }

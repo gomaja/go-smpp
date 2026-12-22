@@ -189,7 +189,7 @@ func waitSignal(t *testing.T, c <-chan struct{}) {
 	}
 }
 
-// abortGateConn pauses the shutdown transport close before serverSession.close
+// abortGateConn pauses the shutdown transport close before ServerSession.close
 // marks the session closed. That exposes removal-to-abort registration races.
 type abortGateConn struct {
 	*gateConn
@@ -224,7 +224,7 @@ func TestServerRegistrationRechecksAccount(t *testing.T) {
 	bindPipe(t, client, pdu.Transceiver, 0x34)
 	waitSignal(t, g.entered)
 	srv.mu.Lock()
-	var session *serverSession
+	var session *ServerSession
 	for s := range srv.connections {
 		session = s
 	}
@@ -357,7 +357,7 @@ func TestServerErrorBindHeaderOnly(t *testing.T) {
 // Timing benchmarks cannot reliably prove constant-time comparison. Check the
 // security primitive as well as testing credential acceptance on the wire.
 func TestServerPasswordUsesConstantTimeCompare(t *testing.T) {
-	for _, check := range []struct{ path, fn, call string }{{"server.go", "reserveSlot", "Equal"}, {"data/secret.go", "Equal", "ConstantTimeCompare"}} {
+	for _, check := range []struct{ path, fn, call string }{{"server_auth.go", "reserveSlot", "Equal"}, {"data/secret.go", "Equal", "ConstantTimeCompare"}} {
 		f, err := parser.ParseFile(token.NewFileSet(), check.path, nil, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -422,7 +422,7 @@ func TestServerSubmitSkipsTransmitter(t *testing.T) {
 	pipeAccount(t, srv, pdu.Transmitter, time.Second)
 	bindPipe(t, pipeDial(t, l), pdu.Transmitter, 0x34)
 	await(t, func() bool { return len(srv.GetSystemIDStatus("sys")) == 1 })
-	if err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); !errors.Is(err, ErrNoLiveSession) {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); !errors.Is(err, ErrNoLiveSession) {
 		t.Fatalf("transmitter selected: %v", err)
 	}
 }
@@ -449,8 +449,8 @@ func TestServerConfigValidation(t *testing.T) {
 	}{
 		{"emptyID", SystemIDConfig{}},
 		{"negativeMax", SystemIDConfig{SystemID: "sys", MaxSessions: -1}},
-		{"equalKeepAlive", SystemIDConfig{SystemID: "sys", ReadTimeout: time.Second, EnquireLink: time.Second}},
-		{"longKeepAlive", SystemIDConfig{SystemID: "sys", ReadTimeout: time.Second, EnquireLink: 2 * time.Second}},
+		{"equalKeepAlive", SystemIDConfig{SystemID: "sys", ReadTimeout: time.Second, Keepalive: KeepaliveSettings{Interval: time.Second}}},
+		{"longKeepAlive", SystemIDConfig{SystemID: "sys", ReadTimeout: time.Second, Keepalive: KeepaliveSettings{Interval: 2 * time.Second}}},
 		{"unknownBinding", SystemIDConfig{SystemID: "sys", BindingTypes: []pdu.BindingType{99}}},
 	}
 	for _, tc := range cases {
@@ -463,7 +463,7 @@ func TestServerConfigValidation(t *testing.T) {
 	}
 	srv := NewServer(ServerSettings{})
 	allowed := []pdu.BindingType{pdu.Receiver}
-	cfg := SystemIDConfig{SystemID: "sys", Password: NewSecret("credentials-longer-than-spec"), BindingTypes: allowed, EnquireLink: time.Second}
+	cfg := SystemIDConfig{SystemID: "sys", Password: NewSecret("credentials-longer-than-spec"), BindingTypes: allowed, Keepalive: KeepaliveSettings{Interval: time.Second}}
 	if err := srv.StartSystemID(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -509,7 +509,7 @@ func TestServerSubmitAfterBindHasRunningIO(t *testing.T) {
 	bindPipe(t, c, pdu.Transceiver, 0x34)
 	await(t, func() bool { return len(srv.GetSystemIDStatus("sys")) == 1 })
 	srv.mu.Lock()
-	for s := range srv.sessions["sys"] {
+	for _, s := range srv.sessions["sys"] {
 		if s.trx.Load() == nil {
 			t.Error("session has no I/O")
 		}
@@ -522,7 +522,7 @@ func TestServerSubmitAfterBindHasRunningIO(t *testing.T) {
 	srv.mu.Unlock()
 	d := pdu.NewDeliverSM()
 	d.SetSequenceNumber(219)
-	if err := srv.SubmitToSystemID(context.Background(), "sys", d); err != nil {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", d); err != nil {
 		t.Fatal(err)
 	}
 	raw := readWire(t, c)
@@ -619,7 +619,7 @@ func TestServerConcurrentLifecycle(t *testing.T) {
 		srv, l := pipeServer(t, ServerSettings{}, 0)
 		pipeAccount(t, srv, pdu.Transceiver, 0)
 		srv.mu.Lock()
-		accounts := []*credentials{srv.credStore["sys"]}
+		accounts := []*accountState{srv.credStore["sys"]}
 		srv.mu.Unlock()
 		clients := make(chan net.Conn, 8)
 		var wg sync.WaitGroup
@@ -672,7 +672,7 @@ func TestServerConcurrentLifecycle(t *testing.T) {
 				if s.closed.Load() {
 					return false
 				}
-				if _, ok := srv.sessions[s.systemID][s]; !ok {
+				if srv.sessionsByID[s.ID()] != s {
 					return false
 				}
 			}
@@ -724,13 +724,13 @@ func TestServerConcurrentLifecycle(t *testing.T) {
 	await(t, func() bool { return runtime.NumGoroutine() <= baseline })
 }
 
-func checkServerAccountSlots(t *testing.T, srv *Server, accounts []*credentials) {
+func checkServerAccountSlots(t *testing.T, srv *Server, accounts []*accountState) {
 	t.Helper()
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	registered := make(map[*credentials]int)
+	registered := make(map[*accountState]int)
 	for id, sessions := range srv.sessions {
-		for s := range sessions {
+		for _, s := range sessions {
 			if s.account == nil || srv.credStore[id] != s.account {
 				t.Errorf("orphaned registered account for %s", id)
 			}
@@ -821,7 +821,7 @@ func TestServerVersionGatesAllOptionalParameters(t *testing.T) {
 			}
 			delivery := pdu.NewDeliverSM().(*pdu.DeliverSM)
 			delivery.RegisterOptionalParam(pdu.NewFieldUint8(pdu.TagMoreMessagesToSend, 1))
-			err = srv.SubmitToSystemID(context.Background(), "sys", delivery)
+			_, err = srv.SubmitToSystemID(context.Background(), "sys", delivery)
 			if version < 0x34 {
 				var versionErr *UnsupportedOptionalParametersError
 				if !errors.As(err, &versionErr) {
@@ -889,7 +889,7 @@ func TestServerSubmitErrorHasContext(t *testing.T) {
 	c := pipeDial(t, l)
 	bindPipe(t, c, pdu.Transceiver, 0x34)
 	await(t, func() bool { return len(srv.GetSystemIDStatus("sys")) == 1 })
-	if err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -970,7 +970,7 @@ func TestServerDeadlineSetupSerializedWithWrite(t *testing.T) {
 	bindPipe(t, c, pdu.Transceiver, 0x34)
 	waitSignal(t, observed.writes) // bind response
 	await(t, func() bool { return len(srv.GetSystemIDStatus("sys")) == 1 })
-	if err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
 		t.Fatal(err)
 	}
 	select {

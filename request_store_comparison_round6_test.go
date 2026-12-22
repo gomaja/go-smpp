@@ -166,7 +166,7 @@ func TestWindowReboundResponseUsesCurrentLineageDiscardedRequests(t *testing.T) 
 			return old, nil
 		}
 		return conn, nil
-	}}, settings, 0, WithRequestStore(store))
+	}}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,14 +191,13 @@ func TestWindowReboundResponseUsesCurrentLineageDiscardedRequests(t *testing.T) 
 	var reservation Request
 	windowResponseAwait(t, func() bool {
 		var found bool
-		reservation, found = store.DefaultStore.Get(context.Background(), request.GetSequenceNumber())
+		reservation, found, _ = store.DefaultStore.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: request.GetSequenceNumber()})
 		return found && !reservation.WrittenAt.IsZero()
 	})
 	store.gateID.Store(reservation.ID)
 	writeWire(t, peer, frame.GetResponse())
 	lifecycleWait(t, store.deleteEntered)
-	// The response has removed the remote row, but is still waiting to claim
-	// local completion. Retiring the enquiry abandons it in the Session lineage.
+	// The local response claim survives a later failed enquiry retirement.
 	store.failDelete.Store(true)
 	if err := session.Transceiver().Submit(pdu.NewEnquireLink()); err != nil {
 		t.Fatal(err)
@@ -213,7 +212,7 @@ func TestWindowReboundResponseUsesCurrentLineageDiscardedRequests(t *testing.T) 
 	sentinel.SetSequenceNumber(0)
 	writeWire(t, peer, sentinel)
 	lifecycleWait(t, barrier)
-	if got := expected.Load(); got != 0 {
-		t.Fatalf("rebound response completed a discarded enquiry %d times, want 0", got)
+	if got := expected.Load(); got != 1 {
+		t.Fatalf("rebound response completed %d times, want 1", got)
 	}
 }

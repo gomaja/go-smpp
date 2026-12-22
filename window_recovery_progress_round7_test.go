@@ -24,14 +24,14 @@ type recoveryProgressRound7Store struct {
 	firstGetAt     atomic.Int64
 }
 
-func (s *recoveryProgressRound7Store) List(ctx context.Context) []Request {
+func (s *recoveryProgressRound7Store) List(ctx context.Context) ([]Request, error) {
 	if s.listTimeout.Load() {
 		<-ctx.Done()
-		return nil
+		return nil, ctx.Err()
 	}
-	rows := s.DefaultStore.List(ctx)
+	rows, _ := s.DefaultStore.List(ctx)
 	slices.SortFunc(rows, func(a, b Request) int { return cmp.Compare(a.GetSequenceNumber(), b.GetSequenceNumber()) })
-	return rows
+	return rows, ctx.Err()
 }
 
 func (s *recoveryProgressRound7Store) Delete(ctx context.Context, request Request) (bool, error) {
@@ -42,14 +42,14 @@ func (s *recoveryProgressRound7Store) Delete(ctx context.Context, request Reques
 	return s.DefaultStore.Delete(ctx, request)
 }
 
-func (s *recoveryProgressRound7Store) Get(ctx context.Context, sequence int32) (Request, bool) {
+func (s *recoveryProgressRound7Store) Get(ctx context.Context, sequence RequestKey) (Request, bool, error) {
 	s.gets.Add(1)
-	if s.firstGet.CompareAndSwap(0, sequence) {
+	if s.firstGet.CompareAndSwap(0, sequence.Sequence) {
 		s.firstGetAt.Store(time.Now().UnixNano())
 	}
-	if s.getTimeout.Load() || s.blockedGet.Load() == sequence {
+	if s.getTimeout.Load() || s.blockedGet.Load() == sequence.Sequence {
 		<-ctx.Done()
-		return Request{}, false
+		return Request{}, false, ctx.Err()
 	}
 	return s.DefaultStore.Get(ctx, sequence)
 }
@@ -74,7 +74,7 @@ func recoveryProgressRound7Written(t *testing.T, out *transmittable, store Reque
 		if err := out.rememberRequest(request); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.Set(context.Background(), request); err != nil {
+		if err := store.Reserve(context.Background(), request); err != nil {
 			t.Fatal(err)
 		}
 		if !out.beginTransmission(request) {
@@ -170,7 +170,7 @@ func TestWindowRecoveryRound7ListCursorSurvivesRebind(t *testing.T) {
 		forceCleanupScan(next)
 		next.retireRequestOwner()
 	}
-	if _, exists := store.Get(context.Background(), rows[8].GetSequenceNumber()); exists {
+	if _, exists, _ := store.Get(context.Background(), rows[8].Key()); exists {
 		t.Fatal("rebind reset recovery progress behind eight consistently unavailable identities")
 	}
 }
@@ -185,7 +185,7 @@ func TestWindowRecoveryRound7CloseCompletesAllBehindBlockedRow(t *testing.T) {
 	settings.OnClosePduRequest = func(p pdu.PDU) { mu.Lock(); completed[p.GetSequenceNumber()]++; mu.Unlock() }
 	conn, cleanup := newPipePair()
 	defer cleanup()
-	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, 0, WithRequestStore(store))
+	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func TestWindowRecoveryRound7CloseCompletesAllBehindBlockedRow(t *testing.T) {
 		}
 	}
 	windowResponseAwait(t, func() bool { n, _ := store.WrittenLength(context.Background(), 0); return n == 20 })
-	rows := store.List(context.Background())
+	rows, _ := store.List(context.Background())
 	store.blockedThrough.Store(rows[0].GetSequenceNumber())
 	if err := session.Close(); err != nil {
 		t.Fatal(err)
@@ -248,7 +248,7 @@ func TestWindowRecoveryRound7CloseUsesBoundedParallelHealthyCleanup(t *testing.T
 	settings.OnClosePduRequest = func(pdu.PDU) { completed.Add(1) }
 	conn, cleanup := newPipePair()
 	defer cleanup()
-	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, 0, WithRequestStore(store))
+	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +341,7 @@ func TestWindowRecoveryRound7IdleSessionFindsForeignCleanupWithoutOwnHint(t *tes
 	settings.PduExpireTimeOut = 0
 	conn2, cleanup2 := newPipePair()
 	defer cleanup2()
-	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn2, nil }}, settings, 0, WithRequestStore(store))
+	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return conn2, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,13 +442,13 @@ func TestWindowRecoveryRound7PhaseCursorSurvivesRebind(t *testing.T) {
 	if store.firstGet.Load() != rows[0].GetSequenceNumber() {
 		t.Fatal("setup did not reach the unavailable own-lineage lookup")
 	}
-	if _, exists := store.DefaultStore.Get(context.Background(), rows[1].GetSequenceNumber()); !exists {
+	if _, exists, _ := store.DefaultStore.Get(context.Background(), rows[1].Key()); !exists {
 		t.Fatal("setup did not leave the healthy row for the unreached List phase")
 	}
 	first.retireRequestOwner()
 	second := recoveryProgressRound7Owner(t, store, settings, dead.lineage)
 	forceCleanupScan(second)
-	if _, exists := store.DefaultStore.Get(context.Background(), rows[1].GetSequenceNumber()); exists {
+	if _, exists, _ := store.DefaultStore.Get(context.Background(), rows[1].Key()); exists {
 		t.Fatal("rebind reset the phase cursor and stranded healthy List cleanup behind the unavailable own lookup")
 	}
 }

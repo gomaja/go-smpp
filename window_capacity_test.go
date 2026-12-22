@@ -21,7 +21,7 @@ func TestWindowPendingReservationsDoNotConsumeCapacity(t *testing.T) {
 	out := newTransmittable(conn, settings, store)
 	defer func() { _ = out.close(ExplicitClosing) }()
 	for range 16 {
-		if err := store.Set(context.Background(), Request{PDU: pdu.NewSubmitSM(), TimeSent: time.Now()}); err != nil {
+		if err := store.Reserve(context.Background(), Request{PDU: pdu.NewSubmitSM(), TimeSent: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -53,14 +53,14 @@ type windowRecoveryGateStore struct {
 	lists            atomic.Int32
 }
 
-func (s *windowRecoveryGateStore) List(ctx context.Context) []Request {
+func (s *windowRecoveryGateStore) List(ctx context.Context) ([]Request, error) {
 	s.lists.Add(1)
 	s.once.Do(func() { close(s.entered) })
 	select {
 	case <-s.release:
 		return s.DefaultStore.List(ctx)
 	case <-ctx.Done():
-		return nil
+		return nil, ctx.Err()
 	}
 }
 func TestWindowFullRecoveryDoesNotWaitForList(t *testing.T) {
@@ -72,7 +72,7 @@ func TestWindowFullRecoveryDoesNotWaitForList(t *testing.T) {
 	settings.StoreAccessTimeOut = time.Second
 	out := newTransmittable(conn, settings, store)
 	defer func() { close(store.release); _ = out.close(ExplicitClosing) }()
-	if err := store.Set(context.Background(), Request{PDU: pdu.NewSubmitSM(), WrittenAt: time.Now()}); err != nil {
+	if err := store.Reserve(context.Background(), Request{PDU: pdu.NewSubmitSM(), WrittenAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	returned := make(chan error, 1)
@@ -175,8 +175,8 @@ type windowUncertainSetStore struct {
 	failDelete atomic.Bool
 }
 
-func (s *windowUncertainSetStore) Set(ctx context.Context, r Request) error {
-	if err := s.DefaultStore.Set(ctx, r); err != nil {
+func (s *windowUncertainSetStore) Reserve(ctx context.Context, r Request) error {
+	if err := s.DefaultStore.Reserve(ctx, r); err != nil {
 		return err
 	}
 	return errors.New("set acknowledgement lost")
@@ -227,9 +227,9 @@ type windowEmptyListStore struct {
 	empty atomic.Bool
 }
 
-func (s *windowEmptyListStore) List(ctx context.Context) []Request {
+func (s *windowEmptyListStore) List(ctx context.Context) ([]Request, error) {
 	if s.empty.Load() {
-		return nil
+		return nil, ctx.Err()
 	}
 	return s.windowDeadOwnerStore.List(ctx)
 }
@@ -245,7 +245,7 @@ func TestWindowFinalClosedForeignSessionOrphansAreSilent(t *testing.T) {
 	settings.ExpireCheckTimer = time.Hour
 	var firstCallbacks, foreignCallbacks atomic.Int32
 	settings.OnClosePduRequest = func(pdu.PDU) { firstCallbacks.Add(1) }
-	first, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return firstConn, nil }}, settings, 0, WithRequestStore(store))
+	first, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return firstConn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +264,7 @@ func TestWindowFinalClosedForeignSessionOrphansAreSilent(t *testing.T) {
 	nextSettings.WindowedRequestTracking = &window
 	nextSettings.OnClosePduRequest = func(pdu.PDU) { foreignCallbacks.Add(1) }
 	nextSettings.OnExpiredPduRequest = func(pdu.PDU) bool { foreignCallbacks.Add(1); return false }
-	next, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return nextConn, nil }}, nextSettings, 0, WithRequestStore(store))
+	next, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return nextConn, nil }}, nextSettings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestWindowFastEmptyListRetainsRebindCleanupHint(t *testing.T) {
 			return firstConn, nil
 		}
 		return nextConn, nil
-	}}, settings, 0, WithRequestStore(store))
+	}}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,15 +305,12 @@ func TestWindowFastEmptyListRetainsRebindCleanupHint(t *testing.T) {
 	store.empty.Store(true)
 	store.failDeletes.Store(true)
 	old := session.bound()
-	if err = old.Close(); err != nil {
-		t.Fatal(err)
-	}
+	session.rebind()
 	if !old.out.lineage.orphaned.Load() {
 		t.Error("fast-empty List lost outstanding cleanup hint")
 	}
 	store.empty.Store(false)
 	store.failDeletes.Store(false)
-	session.rebind()
 	next := session.bound()
 	if next == old {
 		t.Fatal("did not rebind")
@@ -339,7 +336,7 @@ func TestWindowMarkFailureRepairsWrittenMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.reclaimWG.Wait()
-	saved, ok := store.Get(context.Background(), request.GetSequenceNumber())
+	saved, ok, _ := store.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: request.GetSequenceNumber()})
 	if !ok || saved.WrittenAt.IsZero() {
 		t.Fatal("successful write remained pending after metadata retry")
 	}
@@ -352,8 +349,8 @@ type windowProducerStore struct {
 	responses   chan struct{}
 }
 
-func (s *windowProducerStore) Set(ctx context.Context, r Request) error {
-	err := s.DefaultStore.Set(ctx, r)
+func (s *windowProducerStore) Reserve(ctx context.Context, r Request) error {
+	err := s.DefaultStore.Reserve(ctx, r)
 	if err == nil && s.reserved.Add(1) == 16 {
 		close(s.allReserved)
 	}
@@ -402,8 +399,9 @@ func TestWindowSixteenProducersUseWrittenCapacity(t *testing.T) {
 	for range 16 {
 		go func() { submissions <- v.Submit(pdu.NewSubmitSM()) }()
 	}
-	lifecycleWait(t, store.allReserved)
+	windowResponseAwait(t, func() bool { return store.reserved.Load() == 10 })
 	v.start()
+	lifecycleWait(t, store.allReserved)
 	for range 16 {
 		select {
 		case err := <-submissions:
@@ -435,7 +433,7 @@ func TestWindowFullRecoveryRateLimitsCompletedScans(t *testing.T) {
 	settings := lifecycleSettings()
 	settings.MaxWindowSize = 1
 	settings.ExpireCheckTimer = time.Hour
-	if err := store.Set(context.Background(), Request{PDU: pdu.NewSubmitSM(), WrittenAt: time.Now()}); err != nil {
+	if err := store.Reserve(context.Background(), Request{PDU: pdu.NewSubmitSM(), WrittenAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	out := newTransmittable(conn, settings, store)
@@ -457,10 +455,10 @@ type windowTimeoutListStore struct {
 	once    sync.Once
 }
 
-func (s *windowTimeoutListStore) List(ctx context.Context) []Request {
+func (s *windowTimeoutListStore) List(ctx context.Context) ([]Request, error) {
 	s.once.Do(func() { close(s.entered) })
 	<-ctx.Done()
-	return nil
+	return nil, ctx.Err()
 }
 func TestWindowRecoveryListTimeoutRetainsHint(t *testing.T) {
 	conn, cleanup := newPipePair()
@@ -469,7 +467,7 @@ func TestWindowRecoveryListTimeoutRetainsHint(t *testing.T) {
 	settings := lifecycleSettings()
 	settings.MaxWindowSize = 1
 	settings.StoreAccessTimeOut = time.Millisecond
-	if err := store.Set(context.Background(), Request{PDU: pdu.NewSubmitSM(), WrittenAt: time.Now()}); err != nil {
+	if err := store.Reserve(context.Background(), Request{PDU: pdu.NewSubmitSM(), WrittenAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	out := newTransmittable(conn, settings, store)
@@ -487,9 +485,9 @@ type windowEmptyRepairStore struct {
 	empty atomic.Bool
 }
 
-func (s *windowEmptyRepairStore) List(ctx context.Context) []Request {
+func (s *windowEmptyRepairStore) List(ctx context.Context) ([]Request, error) {
 	if s.empty.Load() {
-		return nil
+		return nil, ctx.Err()
 	}
 	return s.DefaultStore.List(ctx)
 }
@@ -515,7 +513,7 @@ func TestWindowFastEmptyListRetainsMetadataRepairHint(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.reclaimWG.Wait()
-	saved, _ := store.Get(context.Background(), request.GetSequenceNumber())
+	saved, _, _ := store.Get(context.Background(), RequestKey{Owner: out.owner, Sequence: request.GetSequenceNumber()})
 	if saved.WrittenAt.IsZero() {
 		t.Fatal("known write remained pending after store recovery")
 	}
@@ -533,7 +531,7 @@ func TestWindowSharedSessionsRepairForeignWrittenCapacity(t *testing.T) {
 	settings := lifecycleSettings()
 	settings.MaxWindowSize = 1
 	var foreignCallbacks atomic.Int32
-	first, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return firstConn, nil }}, settings, 0, WithRequestStore(store))
+	first, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return firstConn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +544,7 @@ func TestWindowSharedSessionsRepairForeignWrittenCapacity(t *testing.T) {
 	window := *settings.WindowedRequestTracking
 	settings.WindowedRequestTracking = &window
 	settings.OnClosePduRequest = func(pdu.PDU) { foreignCallbacks.Add(1) }
-	next, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return nextConn, nil }}, settings, 0, WithRequestStore(store))
+	next, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) { return nextConn, nil }}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -655,9 +653,9 @@ func (s *windowWriteBudgetStore) Length(ctx context.Context) (int, error) {
 	return s.DefaultStore.Length(ctx)
 }
 
-func (s *windowWriteBudgetStore) Set(ctx context.Context, r Request) error {
+func (s *windowWriteBudgetStore) Reserve(ctx context.Context, r Request) error {
 	s.reservationContext = ctx
-	return s.DefaultStore.Set(ctx, r)
+	return s.DefaultStore.Reserve(ctx, r)
 }
 
 func TestWindowRepeatedWritesKeepOwnerAccounting(t *testing.T) {

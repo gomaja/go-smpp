@@ -18,7 +18,7 @@ func BenchmarkFullWindowWrite(b *testing.B) {
 			conn, cleanup := newPipePair()
 			defer cleanup()
 			settings := lifecycleSettings()
-			settings.MaxWindowSize = uint8(occupancy)
+			settings.MaxWindowSize = occupancy
 			store := NewDefaultStore()
 			out := newTransmittable(conn, settings, store)
 			out.trackRequestOwner()
@@ -26,7 +26,7 @@ func BenchmarkFullWindowWrite(b *testing.B) {
 			ctx := context.Background()
 			for range occupancy {
 				request := Request{PDU: pdu.NewSubmitSM(), TimeSent: time.Now(), WrittenAt: time.Now()}
-				if err := store.Set(ctx, request); err != nil {
+				if err := store.Reserve(ctx, request); err != nil {
 					b.Fatal(err)
 				}
 			}

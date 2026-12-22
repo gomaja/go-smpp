@@ -59,7 +59,7 @@ func (c *openBindDeadlineConn) SetWriteDeadline(d time.Time) error {
 	return c.Conn.SetWriteDeadline(d)
 }
 
-func handshakeSession(wire []byte, writeErr error) (*serverSession, *handshakeConn) {
+func handshakeSession(wire []byte, writeErr error) (*ServerSession, *handshakeConn) {
 	c := &handshakeConn{Reader: bytes.NewReader(wire), writeErr: writeErr}
 	srv := NewServer(ServerSettings{SystemID: "smsc", BindTimeout: time.Second})
 	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}); err != nil {
@@ -68,7 +68,7 @@ func handshakeSession(wire []byte, writeErr error) (*serverSession, *handshakeCo
 	return newServerSession(c, srv), c
 }
 
-func handshakeRun(t *testing.T, wire, want string, writeErr error) (*serverSession, *handshakeConn, error) {
+func handshakeRun(t *testing.T, wire, want string, writeErr error) (*ServerSession, *handshakeConn, error) {
 	t.Helper()
 	s, c := handshakeSession(openBindBytes(t, wire), writeErr)
 	err := s.handleBind()

@@ -12,7 +12,7 @@ type ReplaceSMResp struct {
 // NewReplaceSMResp returns ReplaceSMResp.
 func NewReplaceSMResp() PDU {
 	c := &ReplaceSMResp{
-		base: newBase(),
+		base: newEmptyBase(),
 	}
 	c.CommandID = data.REPLACE_SM_RESP
 	return c

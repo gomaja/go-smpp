@@ -25,12 +25,12 @@ type cleanupOutageStore struct {
 	gets        atomic.Int32
 }
 
-func (s *cleanupOutageStore) Set(ctx context.Context, request Request) error {
+func (s *cleanupOutageStore) Reserve(ctx context.Context, request Request) error {
 	s.sets.Add(1)
 	if s.outage.Load() {
 		return errors.New("store unavailable")
 	}
-	return s.DefaultStore.Set(ctx, request)
+	return s.DefaultStore.Reserve(ctx, request)
 }
 func (s *cleanupOutageStore) Delete(ctx context.Context, request Request) (bool, error) {
 	if s.outage.Load() {
@@ -38,19 +38,19 @@ func (s *cleanupOutageStore) Delete(ctx context.Context, request Request) (bool,
 	}
 	return s.DefaultStore.Delete(ctx, request)
 }
-func (s *cleanupOutageStore) List(ctx context.Context) []Request {
+func (s *cleanupOutageStore) List(ctx context.Context) ([]Request, error) {
 	s.lists.Add(1)
 	if s.listTimeout.Load() {
 		<-ctx.Done()
-		return nil
+		return nil, ctx.Err()
 	}
 	return s.DefaultStore.List(ctx)
 }
-func (s *cleanupOutageStore) Get(ctx context.Context, sequence int32) (Request, bool) {
+func (s *cleanupOutageStore) Get(ctx context.Context, sequence RequestKey) (Request, bool, error) {
 	s.gets.Add(1)
 	if s.getTimeout.Load() {
 		<-ctx.Done()
-		return Request{}, false
+		return Request{}, false, ctx.Err()
 	}
 	return s.DefaultStore.Get(ctx, sequence)
 }
@@ -146,7 +146,7 @@ func TestWindowUncertainAbsencePreservesReplacement(t *testing.T) {
 	other := pdu.NewSubmitSM()
 	other.SetSequenceNumber(p.GetSequenceNumber())
 	replacement := Request{PDU: other, Owner: ^out.owner, ID: ^uint64(0), Lineage: ^out.lineage.id}
-	if err := store.Set(context.Background(), replacement); err != nil {
+	if err := store.Reserve(context.Background(), replacement); err != nil {
 		t.Fatal(err)
 	}
 	forceCleanupScan(out)
@@ -154,7 +154,7 @@ func TestWindowUncertainAbsencePreservesReplacement(t *testing.T) {
 	if requests != 0 || abandoned != 0 || out.lineage.orphaned.Load() {
 		t.Fatalf("replacement retained uncertainty: %d/%d hint=%v", requests, abandoned, out.lineage.orphaned.Load())
 	}
-	retained, ok := store.Get(context.Background(), other.GetSequenceNumber())
+	retained, ok, _ := store.Get(context.Background(), replacement.Key())
 	if !ok || retained.ID != replacement.ID {
 		t.Fatal("recovery deleted replacement")
 	}
@@ -187,7 +187,7 @@ func TestWindowUncertainReplacementUsesFullIdentity(t *testing.T) {
 				replacement.ID = ^replacement.ID
 			}
 			store.outage.Store(false)
-			if err := store.Set(context.Background(), replacement); err != nil {
+			if err := store.Reserve(context.Background(), replacement); err != nil {
 				t.Fatal(err)
 			}
 			forceCleanupScan(out)
@@ -195,7 +195,7 @@ func TestWindowUncertainReplacementUsesFullIdentity(t *testing.T) {
 			if requests != 0 || abandoned != 0 {
 				t.Fatalf("%s replacement retained uncertainty: %d/%d", field, requests, abandoned)
 			}
-			if retained, exists := store.Get(context.Background(), replacement.GetSequenceNumber()); !exists || retained != replacement {
+			if retained, exists, _ := store.Get(context.Background(), replacement.Key()); !exists || retained != replacement {
 				t.Fatal("replacement was modified or removed")
 			}
 		})
@@ -210,11 +210,11 @@ func TestWindowRecoveryPreservesUnknownProcessOwner(t *testing.T) {
 	defer func() { _ = out.close(ExplicitClosing) }()
 	request := out.newRequest(pdu.NewSubmitSM())
 	request.Owner, request.Lineage = ^request.Owner, ^request.Lineage
-	if err := store.Set(context.Background(), request); err != nil {
+	if err := store.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
 	forceCleanupScan(out)
-	if _, exists := store.Get(context.Background(), request.GetSequenceNumber()); !exists {
+	if _, exists, _ := store.Get(context.Background(), request.Key()); !exists {
 		t.Fatal("unknown process's request was reclaimed without a local owner ledger")
 	}
 }
@@ -327,7 +327,7 @@ func TestWindowForeignCleanupRequiresExactDeadOwnerIdentity(t *testing.T) {
 			if _, err := first.out.write(pdu.NewSubmitSM()); err != nil {
 				t.Fatal(err)
 			}
-			entries := store.List(context.Background())
+			entries, _ := store.List(context.Background())
 			store.stuck.Store(entries[0].GetSequenceNumber())
 			if err := first.Close(); err != nil {
 				t.Fatal(err)
@@ -340,7 +340,7 @@ func TestWindowForeignCleanupRequiresExactDeadOwnerIdentity(t *testing.T) {
 			foreign := original
 			foreign.ID = ^original.ID
 			foreign.WrittenAt = time.Now().Add(-time.Hour)
-			if err := store.Set(context.Background(), foreign); err != nil {
+			if err := store.Reserve(context.Background(), foreign); err != nil {
 				t.Fatal(err)
 			}
 			store.stuck.Store(0)
@@ -351,7 +351,7 @@ func TestWindowForeignCleanupRequiresExactDeadOwnerIdentity(t *testing.T) {
 			} else {
 				forceCleanupScan(second.out)
 			}
-			if _, ok := store.Get(context.Background(), foreign.GetSequenceNumber()); !ok {
+			if _, ok, _ := store.Get(context.Background(), foreign.Key()); !ok {
 				t.Fatal("another process's row was deleted because Owner collided")
 			}
 		})
@@ -370,7 +370,7 @@ func TestWindowForeignCleanupRequiresMatchingSequence(t *testing.T) {
 	if _, err := first.out.write(message); err != nil {
 		t.Fatal(err)
 	}
-	original, _ := store.Get(context.Background(), message.GetSequenceNumber())
+	original, _, _ := store.Get(context.Background(), RequestKey{Owner: first.out.owner, Sequence: message.GetSequenceNumber()})
 	store.stuck.Store(original.GetSequenceNumber())
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
@@ -378,13 +378,13 @@ func TestWindowForeignCleanupRequiresMatchingSequence(t *testing.T) {
 	t.Cleanup(func() { liveRequestOwners.Delete(first.out.owner) })
 	collision := original
 	collision.PDU = pdu.NewSubmitSM()
-	if err := store.Set(context.Background(), collision); err != nil {
+	if err := store.Reserve(context.Background(), collision); err != nil {
 		t.Fatal(err)
 	}
 	second := newTransceivable(secondConn, settings, store)
 	defer func() { _ = second.Close() }()
 	forceCleanupScan(second.out)
-	if _, exists := store.Get(context.Background(), collision.GetSequenceNumber()); !exists {
+	if _, exists, _ := store.Get(context.Background(), collision.Key()); !exists {
 		t.Fatal("foreign cleanup removed a sequence absent from the dead owner's ledger")
 	}
 }
@@ -401,7 +401,7 @@ func TestWindowForeignCleanupRequiresMatchingLineage(t *testing.T) {
 	if _, err := first.out.write(message); err != nil {
 		t.Fatal(err)
 	}
-	original, _ := store.Get(context.Background(), message.GetSequenceNumber())
+	original, _, _ := store.Get(context.Background(), RequestKey{Owner: first.out.owner, Sequence: message.GetSequenceNumber()})
 	store.stuck.Store(original.GetSequenceNumber())
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
@@ -412,14 +412,14 @@ func TestWindowForeignCleanupRequiresMatchingLineage(t *testing.T) {
 	}
 	collision := original
 	collision.Lineage = ^original.Lineage
-	if err := store.Set(context.Background(), collision); err != nil {
+	if err := store.Reserve(context.Background(), collision); err != nil {
 		t.Fatal(err)
 	}
 	store.stuck.Store(0)
 	second := newTransceivable(secondConn, settings, store)
 	defer func() { _ = second.Close() }()
 	forceCleanupScan(second.out)
-	if _, exists := store.Get(context.Background(), collision.GetSequenceNumber()); !exists {
+	if _, exists, _ := store.Get(context.Background(), collision.Key()); !exists {
 		t.Fatal("foreign cleanup removed a row outside the dead owner's lineage")
 	}
 }
@@ -454,7 +454,7 @@ func TestWindowProcessIdentityPrefixAndFallback(t *testing.T) {
 
 func TestWindowProcessIdentitiesDifferAcrossProcesses(t *testing.T) {
 	if os.Getenv("SMPP_TEST_IDENTITY_CHILD") == "1" {
-		out := newTransmittable(nil, Settings{}, nil)
+		out := newTransmittable(nil, Settings{SubmitQueueSize: 1}, nil)
 		request := out.newRequest(pdu.NewSubmitSM())
 		fmt.Printf("request-identity=%x/%x/%x\n", request.Owner, request.Lineage, request.ID)
 		return

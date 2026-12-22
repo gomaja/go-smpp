@@ -2,6 +2,8 @@ package gosmpp
 
 import (
 	"bufio"
+	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -14,31 +16,44 @@ import (
 
 // Connection wraps over net.Conn with buffered data reader.
 type Connection struct {
-	systemID    string
-	conn        net.Conn
-	reader      *bufio.Reader
-	readerOnce  sync.Once
-	writeMu     sync.Mutex
-	closeOnce   sync.Once
-	closeErr    error
-	closing     atomic.Bool
-	writeFailed atomic.Bool
+	systemID       string
+	clientID       string
+	id             SessionID
+	capabilities   PeerCapabilities
+	generator      SequenceGenerator
+	readBufferSize int
+	conn           net.Conn
+	reader         *bufio.Reader
+	readerOnce     sync.Once
+	writeMu        sync.Mutex
+	closeOnce      sync.Once
+	closeErr       error
+	closing        atomic.Bool
+	writeFailed    atomic.Bool
+	replyExpired   atomic.Bool
 }
 
 // NewConnection returns a Connection. Its read buffer is allocated on the first
 // Read, so idle connections and raw bind exchanges retain no read buffer.
 func NewConnection(conn net.Conn) (c *Connection) {
-	c = &Connection{
-		conn: conn,
+	return NewConnectionWithOptions(conn, ConnectionOptions{})
+}
+
+type ConnectionOptions struct{ ReadBufferSize int }
+
+func NewConnectionWithOptions(conn net.Conn, opts ConnectionOptions) *Connection {
+	size := opts.ReadBufferSize
+	if size <= 0 {
+		size = 16 << 10
 	}
-	return
+	return &Connection{conn: conn, readBufferSize: size}
 }
 
 // Read reads data from the connection.
 // Read can be made to time out and return an Error with Timeout() == true
 // after a fixed time limit; see SetDeadline and SetReadDeadline.
 func (c *Connection) Read(b []byte) (n int, err error) {
-	c.readerOnce.Do(func() { c.reader = bufio.NewReaderSize(c.conn, 128<<10) })
+	c.readerOnce.Do(func() { c.reader = bufio.NewReaderSize(c.conn, c.readBufferSize) })
 	n, err = c.reader.Read(b)
 	return
 }
@@ -68,6 +83,14 @@ func (c *Connection) WritePDU(p pdu.PDU) (int, error) {
 // finished. Otherwise a waiting response could extend an active delivery's
 // deadline, or spend its own timeout waiting for the writer lock.
 func (c *Connection) writePDUWithTimeout(p pdu.PDU, timeout time.Duration) (int, error) {
+	frame, err := encodeFrame(p)
+	if err != nil {
+		return 0, err
+	}
+	return c.writeFrameWithTimeout(frame, timeout, nil)
+}
+
+func (c *Connection) writeFrameWithTimeout(frame []byte, timeout time.Duration, begin func() bool) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.closing.Load() || c.writeFailed.Load() {
@@ -80,17 +103,101 @@ func (c *Connection) writePDUWithTimeout(p pdu.PDU, timeout time.Duration) (int,
 	if err := c.conn.SetWriteDeadline(deadline); err != nil {
 		return 0, err
 	}
-	return c.writePDU(p)
+	if begin != nil && !begin() {
+		return 0, &completedRequestError{ErrConnectionClosing}
+	}
+	n, err := c.writeFrame(frame)
+	// A reply watchdog may interrupt an active delivery at the same instant
+	// as its own deadline. Preserve both the timeout and transport error.
+	if err != nil && c.replyExpired.Load() && (errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed)) {
+		err = errors.Join(context.DeadlineExceeded, err)
+	}
+	return n, err
 }
 
-func (c *Connection) writePDU(p pdu.PDU) (n int, err error) {
+// Bound both writer acquisition and transport I/O. If the watchdog won,
+// join its abort before returning to any observer or application callback.
+func (c *Connection) writeFrameBounded(frame []byte, timeout time.Duration, final bool, onTimeout func()) (int, error) {
+	var timer *time.Timer
+	var aborted chan struct{}
+	if timeout > 0 {
+		aborted = make(chan struct{})
+		timer = time.AfterFunc(timeout, func() {
+			defer close(aborted)
+			c.replyExpired.Store(true)
+			c.closing.Store(true)
+			onTimeout()
+		})
+	}
+	var n int
+	var err error
+	if final {
+		n, err = c.writeFinalFrame(frame, timeout)
+	} else {
+		n, err = c.writeFrameWithTimeout(frame, timeout, nil)
+	}
+	if timer != nil && !timer.Stop() {
+		<-aborted
+		// Preserve the transport cause so shutdown can recognize a reply
+		// interrupted by a concurrent write failure.
+		err = errors.Join(context.DeadlineExceeded, err)
+	}
+	return n, err
+}
+
+func (c *Connection) abort() {
+	if tlsConn, ok := c.conn.(*tls.Conn); ok {
+		_ = tlsConn.NetConn().Close()
+	}
+	_ = c.Close()
+}
+
+// SMPP v3.4 §3.4 applies to both queued submissions and direct replies.
+func (c *Connection) validateOptionalParameters(p pdu.PDU) error {
+	if c != nil && c.capabilities.RequestedVersion != 0 && !c.capabilities.OptionalParams && hasOptionalParameters(p) {
+		return &UnsupportedOptionalParametersError{SystemID: c.systemID, InterfaceVersion: c.capabilities.EffectiveVersion}
+	}
+	return nil
+}
+
+// writeFinalFrame serializes a terminal PDU after any active
+// write and prevents a waiting response from following it (SMPP v3.4 §4.2).
+func (c *Connection) writeFinalFrame(frame []byte, timeout time.Duration) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closing.Swap(true) || c.writeFailed.Load() {
+		return 0, ErrConnectionClosing
+	}
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	if err := c.conn.SetWriteDeadline(deadline); err != nil {
+		return 0, err
+	}
+	return c.writeFrame(frame)
+}
+
+func (c *Connection) writePDU(p pdu.PDU) (int, error) {
+	frame, err := encodeFrame(p)
+	if err != nil {
+		return 0, err
+	}
+	return c.writeFrame(frame)
+}
+
+func encodeFrame(p pdu.PDU) ([]byte, error) {
 	buf := pdu.NewBuffer(make([]byte, 0, 64))
 	p.Marshal(buf)
-	if err = buf.Err(); err != nil {
-		return 0, pdu.NewEncodeError(p, err)
+	if err := buf.Err(); err != nil {
+		return nil, pdu.NewEncodeError(p, err)
 	}
-	n, err = c.conn.Write(buf.Bytes())
-	if err == nil && n != buf.Len() {
+	return buf.Bytes(), nil
+}
+
+func (c *Connection) writeFrame(frame []byte) (n int, err error) {
+	n, err = c.conn.Write(frame)
+	if err == nil && n != len(frame) {
 		err = io.ErrShortWrite
 	}
 	var networkError net.Error
@@ -105,11 +212,10 @@ const unbindWriteTimeout = 50 * time.Millisecond
 // SMPP v3.4 §4.2 and v5 §§2.3.5–2.3.6: explicitly deregister before
 // dropping the transport. Do not queue behind an active (possibly partial)
 // write, or wait indefinitely for a peer that has stopped reading.
-func (c *Connection) tryUnbind() {
+func (c *Connection) tryUnbind(next ...func() (int32, error)) {
 	// Reject writers already waiting for the lock as well as future writers;
 	// otherwise one can append application traffic after our unbind.
-	c.closing.Store(true)
-	if !c.writeMu.TryLock() {
+	if c.closing.Swap(true) || !c.writeMu.TryLock() {
 		return
 	}
 	defer c.writeMu.Unlock()
@@ -121,7 +227,15 @@ func (c *Connection) tryUnbind() {
 	if err := c.conn.SetWriteDeadline(time.Now().Add(unbindWriteTimeout)); err != nil {
 		return
 	}
-	_, _ = c.writePDU(pdu.NewUnbind())
+	p := pdu.NewUnbind()
+	if len(next) > 0 {
+		seq, err := next[0]()
+		if err != nil {
+			return
+		}
+		p.SetSequenceNumber(seq)
+	}
+	_, _ = c.writePDU(p)
 }
 
 // Close closes the connection.

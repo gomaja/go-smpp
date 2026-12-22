@@ -36,7 +36,7 @@ func TestEncodeErrorPrefixBind(t *testing.T) {
 	t.Cleanup(func() { _ = local.Close() })
 	t.Cleanup(func() { _ = peer.Close() })
 	dialer := DialerFunc(func(context.Context, string) (net.Conn, error) { return local, nil })
-	session, err := NewSession(TRXConnector(dialer, Auth{SystemID: "id", Password: NewSecret(password)}), Settings{ReadTimeout: time.Second}, 0)
+	session, err := NewSession(TRXConnector(dialer, Auth{SystemID: "id", Password: NewSecret(password)}), Settings{ReadTimeout: time.Second})
 	if session != nil {
 		t.Cleanup(func() { _ = session.Close() })
 	}
@@ -61,7 +61,7 @@ func TestEncodeErrorPrefixSubmitToSystemID(t *testing.T) {
 	waitForSessions(t, srv, "id", 1)
 	p := pdu.NewDeliverSM().(*pdu.DeliverSM)
 	p.ServiceType = "synthetic\x00type"
-	err := srv.SubmitToSystemID(context.Background(), "id", p)
+	_, err := srv.SubmitToSystemID(context.Background(), "id", p)
 	require.ErrorIs(t, err, pdu.ErrEncode)
 	var encodeErr *pdu.EncodeError
 	require.ErrorAs(t, err, &encodeErr)

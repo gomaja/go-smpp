@@ -18,11 +18,11 @@ type windowDeadOwnerStore struct {
 	deletedContexts chan context.Context
 }
 
-func (s *windowDeadOwnerStore) Set(ctx context.Context, request Request) error {
+func (s *windowDeadOwnerStore) Reserve(ctx context.Context, request Request) error {
 	if s.closed.Load() {
 		s.setsAfterClose.Add(1)
 	}
-	return s.DefaultStore.Set(ctx, request)
+	return s.DefaultStore.Reserve(ctx, request)
 }
 
 func (s *windowDeadOwnerStore) Delete(ctx context.Context, request Request) (bool, error) {
@@ -78,7 +78,7 @@ func TestWindowReclaimsDeadOwnerWhenExpiryDisabled(t *testing.T) {
 		t.Fatalf("disabled expiry left dead-owner window permanently full: %v", err)
 	}
 	live.out.reclaimWG.Wait()
-	entries := store.List(context.Background())
+	entries, _ := store.List(context.Background())
 	if len(entries) != 1 || entries[0].PDU != fresh || entries[0].Owner != live.out.owner {
 		t.Fatalf("dead-owner entries consumed the new window: %+v", entries)
 	}
@@ -109,7 +109,7 @@ func TestWindowReclamationProtectsLiveOwner(t *testing.T) {
 	if _, err := a.out.write(pdu.NewSubmitSM()); !errors.Is(err, ErrWindowsFull) {
 		t.Fatalf("new write reclaimed another live owner's reservation: %v", err)
 	}
-	request, ok := store.Get(context.Background(), owned.GetSequenceNumber())
+	request, ok, _ := store.Get(context.Background(), RequestKey{Owner: b.out.owner, Sequence: owned.GetSequenceNumber()})
 	if !ok || request.Owner != b.out.owner || closed.Load() != 0 {
 		t.Fatalf("live owner's reservation was lost: present=%v owner=%d close callbacks=%d", ok, request.Owner, closed.Load())
 	}
@@ -169,13 +169,13 @@ type windowReclamationSnapshotStore struct {
 	captured, release chan struct{}
 }
 
-func (s *windowReclamationSnapshotStore) List(ctx context.Context) []Request {
-	requests := s.DefaultStore.List(ctx)
+func (s *windowReclamationSnapshotStore) List(ctx context.Context) ([]Request, error) {
+	requests, _ := s.DefaultStore.List(ctx)
 	if s.gate.CompareAndSwap(true, false) {
 		close(s.captured)
 		<-s.release
 	}
-	return requests
+	return requests, ctx.Err()
 }
 
 func TestWindowReclamationLosesToExpiryCompletion(t *testing.T) {

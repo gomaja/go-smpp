@@ -23,10 +23,12 @@ type SubmitSM struct {
 }
 
 // NewSubmitSM returns SubmitSM PDU.
-func NewSubmitSM() PDU {
+func NewSubmitSM() PDU { return newSubmitSM(newBase()) }
+
+func newSubmitSM(initial base) PDU {
 	message, _ := NewShortMessage("")
 	c := &SubmitSM{
-		base:                 newBase(),
+		base:                 initial,
 		ServiceType:          data.DFLT_SRVTYPE,
 		SourceAddr:           NewAddress(),
 		DestAddr:             NewAddress(),

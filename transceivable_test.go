@@ -92,7 +92,7 @@ func TestTRXSubmitSM(t *testing.T) {
 
 			WriteTimeout: 3 * time.Second,
 
-			EnquireLink: 200 * time.Millisecond,
+			Keepalive: KeepaliveSettings{Interval: 200 * time.Millisecond},
 
 			OnSubmitError: func(_ pdu.PDU, err error) {
 				t.Fatal(err)
@@ -114,7 +114,7 @@ func TestTRXSubmitSM(t *testing.T) {
 			OnClosed: func(state State) {
 				t.Log(state)
 			},
-		}, 5*time.Second)
+		}, WithRebindPolicy(RebindPolicy{InitialDelay: time.Millisecond}))
 	require.Nil(t, err)
 	require.NotNil(t, trans)
 	defer func() {
@@ -129,6 +129,7 @@ func TestTRXSubmitSM(t *testing.T) {
 		responses.waitSubmit(t, request.GetSequenceNumber())
 	}
 	require.True(t, atomic.LoadInt32(&countSubmitSMResp)-baseline >= 20)
+	require.NoError(t, trans.Submit(pdu.NewEnquireLink()))
 	responses.waitEnquireLink(t)
 
 	// Rebinding must restart both directions before accepting another request.
@@ -150,7 +151,7 @@ func TestTRXSubmitSM_with_OnAllPDU(t *testing.T) {
 
 			WriteTimeout: 3 * time.Second,
 
-			EnquireLink: 200 * time.Millisecond,
+			Keepalive: KeepaliveSettings{Interval: 200 * time.Millisecond},
 
 			OnSubmitError: func(_ pdu.PDU, err error) {
 				t.Fatal(err)
@@ -173,7 +174,7 @@ func TestTRXSubmitSM_with_OnAllPDU(t *testing.T) {
 			OnClosed: func(state State) {
 				t.Log(state)
 			},
-		}, 5*time.Second)
+		}, WithRebindPolicy(RebindPolicy{InitialDelay: time.Millisecond}))
 	require.Nil(t, err)
 	require.NotNil(t, trans)
 	defer func() {
@@ -188,6 +189,7 @@ func TestTRXSubmitSM_with_OnAllPDU(t *testing.T) {
 		responses.waitSubmit(t, request.GetSequenceNumber())
 	}
 	require.True(t, atomic.LoadInt32(&countSubmitSMResp)-baseline >= 20)
+	require.NoError(t, trans.Submit(pdu.NewEnquireLink()))
 	responses.waitEnquireLink(t)
 
 	// Rebinding must restart both directions before accepting another request.
@@ -273,7 +275,7 @@ func TestTRXSubmitSM_with_WindowConfig(t *testing.T) {
 
 			WriteTimeout: 3 * time.Second,
 
-			EnquireLink: 200 * time.Millisecond,
+			Keepalive: KeepaliveSettings{Interval: 200 * time.Millisecond},
 
 			OnSubmitError: func(_ pdu.PDU, err error) {
 				t.Fatal(err)
@@ -294,10 +296,7 @@ func TestTRXSubmitSM_with_WindowConfig(t *testing.T) {
 					responses.received(response.PDU)
 				},
 				OnUnexpectedPduResponse: func(response pdu.PDU) {
-					// Automatic keepalives bypass the store and have no window entry.
-					if _, enquiry := response.(*pdu.EnquireLinkResp); enquiry {
-						responses.received(response)
-					}
+					t.Errorf("unexpected response %T", response)
 				},
 				OnExpiredPduRequest: nil,
 				PduExpireTimeOut:    30 * time.Second,
@@ -310,7 +309,7 @@ func TestTRXSubmitSM_with_WindowConfig(t *testing.T) {
 			OnClosed: func(state State) {
 				t.Log(state)
 			},
-		}, 5*time.Second)
+		}, WithRebindPolicy(RebindPolicy{InitialDelay: time.Millisecond}))
 	require.Nil(t, err)
 	require.NotNil(t, trans)
 	defer func() {
@@ -325,6 +324,7 @@ func TestTRXSubmitSM_with_WindowConfig(t *testing.T) {
 		responses.waitSubmit(t, request.GetSequenceNumber())
 	}
 	require.True(t, atomic.LoadInt32(&countSubmitSMResp)-baseline >= 50)
+	require.NoError(t, trans.Submit(pdu.NewEnquireLink()))
 	responses.waitEnquireLink(t)
 
 	// Rebinding must restart both directions before accepting another request.
@@ -346,7 +346,7 @@ func TestTRXSubmitSM_with_WindowConfig_and_AutoRespond(t *testing.T) {
 
 			WriteTimeout: 3 * time.Second,
 
-			EnquireLink: 200 * time.Millisecond,
+			Keepalive: KeepaliveSettings{Interval: 200 * time.Millisecond},
 
 			OnSubmitError: func(_ pdu.PDU, err error) {
 				t.Fatal(err)
@@ -367,10 +367,7 @@ func TestTRXSubmitSM_with_WindowConfig_and_AutoRespond(t *testing.T) {
 					responses.received(response.PDU)
 				},
 				OnUnexpectedPduResponse: func(response pdu.PDU) {
-					// Automatic keepalives bypass the store and have no window entry.
-					if _, enquiry := response.(*pdu.EnquireLinkResp); enquiry {
-						responses.received(response)
-					}
+					t.Errorf("unexpected response %T", response)
 				},
 				OnExpiredPduRequest: nil,
 				PduExpireTimeOut:    30 * time.Second,
@@ -383,7 +380,7 @@ func TestTRXSubmitSM_with_WindowConfig_and_AutoRespond(t *testing.T) {
 			OnClosed: func(state State) {
 				t.Log("rebinded")
 			},
-		}, 5*time.Second)
+		}, WithRebindPolicy(RebindPolicy{InitialDelay: time.Millisecond}))
 	require.Nil(t, err)
 	require.NotNil(t, trans)
 	defer func() {
@@ -398,6 +395,7 @@ func TestTRXSubmitSM_with_WindowConfig_and_AutoRespond(t *testing.T) {
 		responses.waitSubmit(t, request.GetSequenceNumber())
 	}
 	require.True(t, atomic.LoadInt32(&countSubmitSMResp)-baseline >= 20)
+	require.NoError(t, trans.Submit(pdu.NewEnquireLink()))
 	responses.waitEnquireLink(t)
 
 	// Rebinding must restart both directions before accepting another request.

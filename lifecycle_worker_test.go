@@ -16,7 +16,7 @@ func TestLifecycleStandaloneClosedCallbackCanClose(t *testing.T) {
 			conn, cleanup := newPipePair()
 			var closeTarget func() error
 			callbackDone := make(chan error, 1)
-			settings := Settings{ReadTimeout: time.Hour, OnClosed: func(State) {
+			settings := Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour, OnClosed: func(State) {
 				callbackDone <- closeTarget()
 			}}
 			switch direction {
@@ -76,7 +76,7 @@ func TestSessionLifecycleCloseFromExpiryCallback(t *testing.T) {
 	var err error
 	session, err = NewSession(lifecycleConnector{connect: func() (*Connection, error) {
 		return conn, nil
-	}}, settings, 0, WithRequestStore(store))
+	}}, settings, WithRequestStore(store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestSessionLifecycleCloseFromRebindCallback(t *testing.T) {
 	var attempts atomic.Int32
 	callbackDone := make(chan error, 1)
 	var session *Session
-	settings := Settings{ReadTimeout: time.Hour, OnRebind: func() {
+	settings := Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour, OnRebind: func() {
 		callbackDone <- session.Close()
 	}}
 	var err error
@@ -116,7 +116,7 @@ func TestSessionLifecycleCloseFromRebindCallback(t *testing.T) {
 			return first, nil
 		}
 		return next, nil
-	}}, settings, 0)
+	}}, settings)
 	if err != nil {
 		t.Fatal(err)
 	}

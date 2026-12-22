@@ -8,16 +8,17 @@ import (
 	"time"
 
 	gosmpp "github.com/gomaja/go-smpp"
+	"github.com/gomaja/go-smpp/data"
 	"github.com/gomaja/go-smpp/pdu"
 )
 
 func TestCustomStorePreservesRequestTimestamp(t *testing.T) {
 	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(123456789, 987654321)}
-	if err := store.Set(context.Background(), request); err != nil {
+	if err := store.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
-	stored, ok := store.Get(context.Background(), request.GetSequenceNumber())
+	stored, ok, _ := store.Get(context.Background(), request.Key())
 	if !ok {
 		t.Fatal("stored request is missing")
 	}
@@ -29,16 +30,16 @@ func TestCustomStorePreservesRequestTimestamp(t *testing.T) {
 func TestCustomStoreRejectsEncodingFailureWithoutAddingRequest(t *testing.T) {
 	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(123456789, 0)}
-	if err := store.Set(context.Background(), request); err != nil {
+	if err := store.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
 	invalid := pdu.NewSubmitSM().(*pdu.SubmitSM)
 	invalid.SetSequenceNumber(request.GetSequenceNumber() + 1)
 	invalid.ServiceType = "invalid\x00service"
-	if err := store.Set(context.Background(), gosmpp.Request{PDU: invalid, TimeSent: request.TimeSent}); !errors.Is(err, pdu.ErrEncode) {
+	if err := store.Reserve(context.Background(), gosmpp.Request{PDU: invalid, TimeSent: request.TimeSent}); !errors.Is(err, pdu.ErrEncode) {
 		t.Errorf("Set error = %v, want encoding error", err)
 	}
-	stored, ok := store.Get(context.Background(), request.GetSequenceNumber())
+	stored, ok, _ := store.Get(context.Background(), request.Key())
 	if !ok {
 		t.Fatal("encoding failure replaced the valid request with corrupt data")
 	}
@@ -50,15 +51,15 @@ func TestCustomStoreRejectsEncodingFailureWithoutAddingRequest(t *testing.T) {
 	}
 }
 
-func TestCustomStoreListSkipsCorruptEntry(t *testing.T) {
+func TestCustomStoreListReportsCorruptEntry(t *testing.T) {
 	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(123456789, 0)}
-	if err := store.Set(context.Background(), request); err != nil {
+	if err := store.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
-	store.reservations[-1] = []byte{0xff}
-	requests := store.List(context.Background())
-	if len(requests) != 1 || requests[0].PDU == nil {
+	store.reservations[gosmpp.RequestKey{Sequence: -1}] = []byte{0xff}
+	requests, err := store.List(context.Background())
+	if err == nil || requests != nil {
 		t.Errorf("List returned invalid reservations: %+v", requests)
 	}
 }
@@ -66,19 +67,19 @@ func TestCustomStoreListSkipsCorruptEntry(t *testing.T) {
 func TestCustomStoreClearRemovesRetainedReservations(t *testing.T) {
 	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Now(), Owner: 67, ID: 71}
-	if err := store.Set(context.Background(), request); err != nil {
+	if err := store.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Clear(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := store.Get(context.Background(), request.GetSequenceNumber()); ok {
+	if _, ok, _ := store.Get(context.Background(), request.Key()); ok {
 		t.Error("Clear retained a pending reservation")
 	}
 	if length, err := store.Length(context.Background()); err != nil || length != 0 {
 		t.Errorf("Length after Clear = %d, %v", length, err)
 	}
-	if requests := store.List(context.Background()); len(requests) != 0 {
+	if requests, _ := store.List(context.Background()); len(requests) != 0 {
 		t.Errorf("List after Clear = %+v", requests)
 	}
 	if removed, err := store.Delete(context.Background(), request); err != nil || removed {
@@ -94,14 +95,14 @@ func TestCustomStorePreservesReservationMetadata(t *testing.T) {
 		Owner:    1<<63 + 17,
 		ID:       1<<63 + 99,
 	}
-	if err := store.Set(context.Background(), request); err != nil {
+	if err := store.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
-	stored, ok := store.Get(context.Background(), request.GetSequenceNumber())
+	stored, ok, _ := store.Get(context.Background(), request.Key())
 	if !ok || stored.Owner != request.Owner || stored.ID != request.ID || !stored.TimeSent.Equal(request.TimeSent) {
 		t.Fatalf("serialized reservation = %+v, want %+v", stored, request)
 	}
-	listed := store.List(context.Background())
+	listed, _ := store.List(context.Background())
 	if len(listed) != 1 || listed[0].Owner != request.Owner || listed[0].ID != request.ID || !listed[0].TimeSent.Equal(request.TimeSent) {
 		t.Errorf("listed reservation = %+v, want %+v", listed, request)
 	}
@@ -123,7 +124,7 @@ func TestCustomStoreConditionalDeletePreservesReplacement(t *testing.T) {
 		t.Run(change.name, func(t *testing.T) {
 			store := NewCustomStore()
 			original := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(123456789, 0), Owner: 3, ID: 4}
-			if err := store.Set(context.Background(), original); err != nil {
+			if err := store.Reserve(context.Background(), original); err != nil {
 				t.Fatal(err)
 			}
 			if removed, err := store.Delete(context.Background(), original); err != nil || !removed {
@@ -131,14 +132,14 @@ func TestCustomStoreConditionalDeletePreservesReplacement(t *testing.T) {
 			}
 			replacement := original
 			change.change(&replacement)
-			if err := store.Set(context.Background(), replacement); err != nil {
+			if err := store.Reserve(context.Background(), replacement); err != nil {
 				t.Fatal(err)
 			}
 			removed, err := store.Delete(context.Background(), original)
 			if err != nil || removed {
 				t.Errorf("stale reservation removed replacement = %t, %v", removed, err)
 			}
-			stored, ok := store.Get(context.Background(), original.GetSequenceNumber())
+			stored, ok, _ := store.Get(context.Background(), replacement.Key())
 			if !ok || stored.Owner != replacement.Owner || stored.ID != replacement.ID || !stored.TimeSent.Equal(replacement.TimeSent) {
 				t.Fatalf("replacement was lost: %+v", stored)
 			}
@@ -157,7 +158,7 @@ func TestCustomStoreConditionalDeletePreservesReplacement(t *testing.T) {
 func TestCustomStoreConditionalDeleteHasOneWinner(t *testing.T) {
 	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Now(), Owner: 31, ID: 47}
-	if err := store.Set(context.Background(), request); err != nil {
+	if err := store.Reserve(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
 	type result struct {
@@ -200,13 +201,13 @@ func TestSerializedReservationSnapshot(t *testing.T) {
 	s := NewCustomStore()
 	submit := pdu.NewSubmitSM().(*pdu.SubmitSM)
 	submit.ServiceType = "text"
-	r := gosmpp.Request{PDU: submit, Owner: 1<<63 + 1, ID: 1<<63 + 2, Lineage: 1<<63 + 3, TimeSent: time.Unix(0, 0)}
-	if err := s.Set(ctx, r); err != nil {
+	r := gosmpp.Request{PDU: submit, Expected: data.SUBMIT_SM_RESP, Owner: 1<<63 + 1, ID: 1<<63 + 2, Lineage: 1<<63 + 3, TimeSent: time.Unix(0, 0)}
+	if err := s.Reserve(ctx, r); err != nil {
 		t.Fatal(err)
 	}
 	submit.ServiceType = "other"
-	key := r.GetSequenceNumber()
-	first, ok := s.Get(ctx, key)
+	key := r.Key()
+	first, ok, _ := s.Get(ctx, key)
 	if !ok || !first.WrittenAt.IsZero() || first.PDU.(*pdu.SubmitSM).ServiceType != "text" {
 		t.Fatalf("bad pending snapshot: %+v", first)
 	}
@@ -215,8 +216,8 @@ func TestSerializedReservationSnapshot(t *testing.T) {
 	if ok, err := s.MarkWritten(ctx, r, written); err != nil || !ok {
 		t.Fatalf("mark written: %t, %v", ok, err)
 	}
-	got, ok := s.Get(ctx, key)
-	if !ok || got.Owner != r.Owner || got.ID != r.ID || got.Lineage != r.Lineage || !got.TimeSent.Equal(r.TimeSent) || !got.WrittenAt.Equal(written) || got.PDU.(*pdu.SubmitSM).ServiceType != "text" {
+	got, ok, _ := s.Get(ctx, key)
+	if !ok || got.Expected != r.Expected || got.Owner != r.Owner || got.ID != r.ID || got.Lineage != r.Lineage || !got.TimeSent.Equal(r.TimeSent) || !got.WrittenAt.Equal(written) || got.PDU.(*pdu.SubmitSM).ServiceType != "text" {
 		t.Fatalf("bad written snapshot: %+v", got)
 	}
 }
@@ -225,10 +226,10 @@ func TestCorruptRecordRemainsReserved(t *testing.T) {
 	s := NewCustomStore()
 	ctx := t.Context()
 	r := gosmpp.Request{PDU: pdu.NewSubmitSM(), Owner: 1, ID: 2}
-	if err := s.Set(ctx, r); err != nil {
+	if err := s.Reserve(ctx, r); err != nil {
 		t.Fatal(err)
 	}
-	key := r.GetSequenceNumber()
+	key := r.Key()
 	record := s.reservations[key]
 	for i := range record {
 		if _, err := deserialize(key, record[:i]); err == nil {
@@ -236,7 +237,7 @@ func TestCorruptRecordRemainsReserved(t *testing.T) {
 		}
 	}
 	record[0] ^= 1
-	if _, ok := s.Get(ctx, key); ok {
+	if _, ok, err := s.Get(ctx, key); ok || err == nil {
 		t.Fatal("corrupt read succeeded")
 	}
 	if ok, err := s.MarkWritten(ctx, r, time.Now()); ok || err == nil {
@@ -245,7 +246,7 @@ func TestCorruptRecordRemainsReserved(t *testing.T) {
 	if ok, err := s.Delete(ctx, r); ok || err == nil {
 		t.Fatal("corrupt delete succeeded")
 	}
-	if err := s.Set(ctx, r); !errors.Is(err, gosmpp.ErrSequenceInUse) {
+	if err := s.Reserve(ctx, r); !errors.Is(err, gosmpp.ErrSequenceInUse) {
 		t.Fatalf("lost reservation: %v", err)
 	}
 }
@@ -253,12 +254,13 @@ func TestCorruptRecordRemainsReserved(t *testing.T) {
 func TestCanceledOperationsPreserveReservation(t *testing.T) {
 	s := NewCustomStore()
 	r := gosmpp.Request{PDU: pdu.NewSubmitSM()}
-	if err := s.Set(t.Context(), r); err != nil {
+	if err := s.Reserve(t.Context(), r); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, ok := s.Get(ctx, r.GetSequenceNumber()); ok || s.List(ctx) != nil {
+	rows, listErr := s.List(ctx)
+	if _, ok, err := s.Get(ctx, r.Key()); ok || err == nil || rows != nil || listErr == nil {
 		t.Fatal("canceled read")
 	}
 	if ok, err := s.MarkWritten(ctx, r, time.Now()); ok || !errors.Is(err, context.Canceled) {
@@ -273,7 +275,7 @@ func TestCanceledOperationsPreserveReservation(t *testing.T) {
 	if _, err := s.Length(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatal("canceled length")
 	}
-	if got, ok := s.Get(t.Context(), r.GetSequenceNumber()); !ok || !got.WrittenAt.IsZero() {
+	if got, ok, _ := s.Get(t.Context(), r.Key()); !ok || !got.WrittenAt.IsZero() {
 		t.Fatal("reservation changed")
 	}
 }

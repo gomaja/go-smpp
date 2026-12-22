@@ -70,7 +70,7 @@ func TestLifecycleInterruptedWriteSkipsShutdownUnbind(t *testing.T) {
 				err error
 			}
 			reported := make(chan failure, 2)
-			trx := newTransceivable(connection, Settings{ReadTimeout: time.Hour,
+			trx := newTransceivable(connection, Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour,
 				OnSubmitError: func(p pdu.PDU, err error) { reported <- failure{p, err} },
 			}, nil)
 			trx.start()
@@ -119,9 +119,9 @@ func TestSessionLifecycleCloseFromSubmitErrorCallback(t *testing.T) {
 	var err error
 	session, err = NewSession(lifecycleConnector{connect: func() (*Connection, error) {
 		return NewConnection(lifecycleSubmitFailureConn{client}), nil
-	}}, Settings{ReadTimeout: time.Hour,
+	}}, Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour,
 		OnSubmitError: func(pdu.PDU, error) { _ = session.Close(); close(callbackReturned) },
-	}, 0)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,9 +152,9 @@ func TestSessionLifecycleEncodeFailureStillSendsShutdownUnbind(t *testing.T) {
 	reported := make(chan error, 1)
 	session, err := NewSession(lifecycleConnector{connect: func() (*Connection, error) {
 		return NewConnection(raw), nil
-	}}, Settings{ReadTimeout: time.Hour,
+	}}, Settings{SubmitQueueSize: 1, ReadTimeout: time.Hour,
 		OnSubmitError: func(_ pdu.PDU, err error) { reported <- err },
-	}, 0)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

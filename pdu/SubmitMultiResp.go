@@ -14,7 +14,7 @@ type SubmitMultiResp struct {
 // NewSubmitMultiResp returns new SubmitMultiResp.
 func NewSubmitMultiResp() PDU {
 	c := &SubmitMultiResp{
-		base:          newBase(),
+		base:          newEmptyBase(),
 		MessageID:     data.DFLT_MSGID,
 		UnsuccessSMEs: NewUnsuccessSMEs(),
 	}

@@ -13,13 +13,13 @@ import (
 
 type closeCompletionRound7Store struct {
 	DefaultStore
-	get    func(context.Context, int32) (Request, bool)
+	get    func(context.Context, RequestKey) (Request, bool, error)
 	delete func(context.Context, Request) (bool, error)
-	list   func(context.Context) []Request
+	list   func(context.Context) ([]Request, error)
 	set    func(context.Context, Request) error
 }
 
-func (s *closeCompletionRound7Store) Get(ctx context.Context, sequence int32) (Request, bool) {
+func (s *closeCompletionRound7Store) Get(ctx context.Context, sequence RequestKey) (Request, bool, error) {
 	if s.get != nil {
 		return s.get(ctx, sequence)
 	}
@@ -31,17 +31,17 @@ func (s *closeCompletionRound7Store) Delete(ctx context.Context, request Request
 	}
 	return s.DefaultStore.Delete(ctx, request)
 }
-func (s *closeCompletionRound7Store) List(ctx context.Context) []Request {
+func (s *closeCompletionRound7Store) List(ctx context.Context) ([]Request, error) {
 	if s.list != nil {
 		return s.list(ctx)
 	}
 	return s.DefaultStore.List(ctx)
 }
-func (s *closeCompletionRound7Store) Set(ctx context.Context, request Request) error {
+func (s *closeCompletionRound7Store) Reserve(ctx context.Context, request Request) error {
 	if s.set != nil {
 		return s.set(ctx, request)
 	}
-	return s.DefaultStore.Set(ctx, request)
+	return s.DefaultStore.Reserve(ctx, request)
 }
 
 func TestWindowCloseCompletionRound7AbandonmentBeforeFlushClaim(t *testing.T) {
@@ -67,11 +67,11 @@ func TestWindowCloseCompletionRound7AbandonmentBeforeFlushClaim(t *testing.T) {
 	releaseGet := func() { getReleased.Do(func() { close(getRelease) }) }
 	var release sync.Once
 	releaseDelete := func() { release.Do(func() { close(deleteRelease) }) }
-	store.get = func(ctx context.Context, _ int32) (Request, bool) {
+	store.get = func(ctx context.Context, _ RequestKey) (Request, bool, error) {
 		close(getEntered)
 		<-ctx.Done()
 		<-getRelease
-		return Request{}, false
+		return Request{}, false, ctx.Err()
 	}
 	store.delete = func(ctx context.Context, row Request) (bool, error) {
 		removed, err := store.DefaultStore.Delete(ctx, row)
@@ -88,10 +88,8 @@ func TestWindowCloseCompletionRound7AbandonmentBeforeFlushClaim(t *testing.T) {
 	t.Cleanup(func() { releaseGet(); releaseDelete(); lifecycleWait(t, responseDone); _ = v.Close() })
 	lifecycleWait(t, getEntered)
 	go func() { defer close(closeDone); _ = v.Close() }()
-	lifecycleWait(t, deleteEntered)
 	releaseGet()
-	// The flush has a row snapshot and a pending successful Delete. The
-	// response's failed lookup must suppress completion before the local claim.
+	// The response has claimed the request before the lookup stalls.
 	lifecycleWait(t, responseDone)
 	select {
 	case err := <-errorsSeen:
@@ -103,8 +101,8 @@ func TestWindowCloseCompletionRound7AbandonmentBeforeFlushClaim(t *testing.T) {
 	}
 	releaseDelete()
 	lifecycleWait(t, closeDone)
-	if closed.Load() != 0 || expected.Load() != 0 || expired.Load() != 0 {
-		t.Fatalf("abandoned response retried as a completion: close=%d response=%d expiry=%d", closed.Load(), expected.Load(), expired.Load())
+	if closed.Load() != 0 || expected.Load() != 1 || expired.Load() != 0 {
+		t.Fatalf("matched response retried as a completion: close=%d response=%d expiry=%d", closed.Load(), expected.Load(), expired.Load())
 	}
 }
 
@@ -120,7 +118,7 @@ func TestWindowCloseCompletionRound7HealthyRollbackDoesNotConsumeUncertainty(t *
 	releaseDeletes := func() { released.Do(func() { close(release) }) }
 	var gate atomic.Bool
 	store.set = func(ctx context.Context, row Request) error {
-		err := store.DefaultStore.Set(ctx, row)
+		err := store.DefaultStore.Reserve(ctx, row)
 		arrivals <- row
 		return err
 	}
@@ -132,10 +130,10 @@ func TestWindowCloseCompletionRound7HealthyRollbackDoesNotConsumeUncertainty(t *
 		return store.DefaultStore.Delete(ctx, row)
 	}
 	settings := lifecycleSettings()
-	settings.MaxWindowSize = 1
+	settings.MaxWindowSize = canceled + 2
 	settings.StoreAccessTimeOut = 5 * time.Second
 	v := newTransceivable(conn, settings, store)
-	// Keep the single transport permit occupied. The canceled wave has healthy
+	// Keep the single queue slot occupied. The canceled wave has healthy
 	// reservations but cannot enter transport before cancellation.
 	first := pdu.NewSubmitSM()
 	if err := v.Submit(first); err != nil {
@@ -191,6 +189,7 @@ func TestWindowCloseCompletionRound7HealthyRollbackDoesNotConsumeUncertainty(t *
 	if _, err := v.out.writeQueued(<-v.out.input); err != nil {
 		t.Fatal(err)
 	}
+	v.out.signalQueueSpace()
 	v.in.completeResponse(first.GetResponse(), first.GetSequenceNumber(), nil)
 	select {
 	case err := <-healthyResult:
@@ -227,15 +226,15 @@ func TestWindowCloseCompletionRound7StopsExpiryBeforeNextDelete(t *testing.T) {
 	release := make(chan struct{})
 	var released sync.Once
 	releaseDelete := func() { released.Do(func() { close(release) }) }
-	store.list = func(ctx context.Context) []Request {
+	store.list = func(ctx context.Context) ([]Request, error) {
 		if lists.Add(1) != 1 {
-			return nil
+			return nil, ctx.Err()
 		}
-		rows := store.DefaultStore.List(ctx)
+		rows, _ := store.DefaultStore.List(ctx)
 		for i := range rows {
 			rows[i].WrittenAt = expiredStamp
 		}
-		return rows
+		return rows, ctx.Err()
 	}
 	store.delete = func(ctx context.Context, row Request) (bool, error) {
 		if repaired.Load() {
@@ -318,7 +317,7 @@ func TestWindowCloseCompletionRound7AbandonmentDuringSilentCleanup(t *testing.T)
 			if _, err := v.out.write(request); err != nil {
 				t.Fatal(err)
 			}
-			row, ok := store.DefaultStore.Get(context.Background(), request.GetSequenceNumber())
+			row, ok, _ := store.DefaultStore.Get(context.Background(), RequestKey{Owner: v.out.owner, Sequence: request.GetSequenceNumber()})
 			if !ok {
 				t.Fatal("written request missing")
 			}
@@ -352,21 +351,28 @@ func TestWindowCloseCompletionRound7AbandonmentDuringSilentCleanup(t *testing.T)
 				_ = v.out.resolveUncertainRequests(ctx, v.out.lineage, &gets)
 			}()
 			lifecycleWait(t, deleteEntered)
-			store.get = func(ctx context.Context, _ int32) (Request, bool) { <-ctx.Done(); return Request{}, false }
+			store.get = func(ctx context.Context, _ RequestKey) (Request, bool, error) {
+				<-ctx.Done()
+				return Request{}, false, ctx.Err()
+			}
 			v.in.completeResponse(request.GetResponse(), request.GetSequenceNumber(), nil)
 			releaseDelete()
 			lifecycleWait(t, cleanupDone)
 			// A late replay of the exact row must stay silent even after successful
 			// cleanup removes the live abandonment marker.
 			store.get = nil
-			if err := store.DefaultStore.Set(context.Background(), row); err != nil {
+			if err := store.DefaultStore.Reserve(context.Background(), row); err != nil {
 				t.Fatal(err)
 			}
 			v.in.completeResponse(request.GetResponse(), request.GetSequenceNumber(), nil)
 			v.expireRequests()
 			_ = v.Close()
-			if closed.Load() != 0 || expected.Load() != 0 || expired.Load() != 0 {
-				t.Fatalf("response abandonment lost after %s: close=%d response=%d expiry=%d", path, closed.Load(), expected.Load(), expired.Load())
+			var want int32
+			if path == "retireEnquiry" {
+				want = 1
+			}
+			if closed.Load() != 0 || expected.Load() != want || expired.Load() != 0 {
+				t.Fatalf("response claim lost after %s: close=%d response=%d expiry=%d", path, closed.Load(), expected.Load(), expired.Load())
 			}
 		})
 	}
@@ -464,7 +470,7 @@ func TestWindowCloseCompletionRound7AbandonmentSurvivesTombstoneEviction(t *test
 	if err := out.rememberRequest(first); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Set(context.Background(), first); err != nil {
+	if err := store.Reserve(context.Background(), first); err != nil {
 		t.Fatal(err)
 	}
 	abandonRequest(first)
@@ -504,7 +510,7 @@ func TestWindowRecoveryRound7OwnLookupCannotStarveListedRows(t *testing.T) {
 	for range 5 {
 		forceCleanupScan(next)
 	}
-	if _, exists := store.DefaultStore.Get(context.Background(), rows[1].GetSequenceNumber()); exists {
+	if _, exists, _ := store.DefaultStore.Get(context.Background(), rows[1].Key()); exists {
 		t.Fatal("healthy listed row remains stranded behind the single blocked own-lineage Get")
 	}
 }
@@ -520,7 +526,7 @@ func TestWindowRecoveryRound7OwnGetCapCannotStarveForeignIdentity(t *testing.T) 
 	own := recoveryProgressRound7Owner(t, store, settings)
 	ownRows := recoveryProgressRound7Uncertain(t, own, maxCleanupGets)
 	for _, row := range ownRows {
-		if err := store.DefaultStore.Set(context.Background(), row); err != nil {
+		if err := store.DefaultStore.Reserve(context.Background(), row); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -542,10 +548,10 @@ func TestWindowRecoveryRound7ListReceivesRemainingOperationBudget(t *testing.T) 
 	old.retireRequestOwner()
 	// A healthy backend can require half its configured operation timeout.
 	// It refuses a budget too short to start; no elapsed sleep orders this test.
-	store.list = func(ctx context.Context) []Request {
+	store.list = func(ctx context.Context) ([]Request, error) {
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) < settings.StoreAccessTimeOut/2 {
-			return nil
+			return nil, ctx.Err()
 		}
 		return store.DefaultStore.List(ctx)
 	}
@@ -553,7 +559,7 @@ func TestWindowRecoveryRound7ListReceivesRemainingOperationBudget(t *testing.T) 
 	for range 3 {
 		forceCleanupScan(live)
 	}
-	if _, exists := store.DefaultStore.Get(context.Background(), rows[0].GetSequenceNumber()); exists {
+	if _, exists, _ := store.DefaultStore.Get(context.Background(), rows[0].Key()); exists {
 		t.Fatal("healthy List cannot start within an artificially shortened operation deadline")
 	}
 }
@@ -564,7 +570,7 @@ func TestWindowRecoveryRound7EveryPhaseReceivesFullBudget(t *testing.T) {
 	settings.StoreAccessTimeOut = 90 * time.Millisecond
 	foreign := recoveryProgressRound7Owner(t, store, settings)
 	foreignRows := recoveryProgressRound7Uncertain(t, foreign, 1)
-	if err := store.DefaultStore.Set(context.Background(), foreignRows[0]); err != nil {
+	if err := store.DefaultStore.Reserve(context.Background(), foreignRows[0]); err != nil {
 		t.Fatal(err)
 	}
 	foreign.retireRequestOwner()
@@ -574,9 +580,9 @@ func TestWindowRecoveryRound7EveryPhaseReceivesFullBudget(t *testing.T) {
 	// This position can follow a List timeout. Advancing from the last attempted
 	// phase repeatedly gives the own lookup only the foreign lookup's leftovers.
 	own.lineage.cleanupPhase = 2
-	store.list = func(ctx context.Context) []Request { <-ctx.Done(); return nil }
-	store.get = func(ctx context.Context, sequence int32) (Request, bool) {
-		if sequence == foreignRows[0].GetSequenceNumber() {
+	store.list = func(ctx context.Context) ([]Request, error) { <-ctx.Done(); return nil, ctx.Err() }
+	store.get = func(ctx context.Context, sequence RequestKey) (Request, bool, error) {
+		if sequence.Sequence == foreignRows[0].GetSequenceNumber() {
 			// Model backend latency through a deadline, without using elapsed
 			// sleeps to infer that another goroutine has reached an operation.
 			latency, cancel := context.WithTimeout(ctx, 2*settings.StoreAccessTimeOut/3)
@@ -587,7 +593,7 @@ func TestWindowRecoveryRound7EveryPhaseReceivesFullBudget(t *testing.T) {
 		deadline, _ := ctx.Deadline()
 		if time.Until(deadline) < settings.StoreAccessTimeOut/2 {
 			<-ctx.Done()
-			return Request{}, false
+			return Request{}, false, ctx.Err()
 		}
 		return store.DefaultStore.Get(ctx, sequence)
 	}

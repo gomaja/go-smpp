@@ -14,9 +14,11 @@ type AlertNotification struct {
 }
 
 // NewAlertNotification create new alert notification pdu.
-func NewAlertNotification() PDU {
+func NewAlertNotification() PDU { return newAlertNotification(newBase()) }
+
+func newAlertNotification(initial base) PDU {
 	a := &AlertNotification{
-		base: newBase(),
+		base: initial,
 	}
 	a.CommandID = data.ALERT_NOTIFICATION
 	return a

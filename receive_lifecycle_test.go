@@ -121,7 +121,7 @@ func receiveLifecyclePair(t *testing.T, server bool) (net.Conn, *transceivable, 
 	errorsReceived := make(chan error, 16)
 	if !server {
 		conn, peer := net.Pipe()
-		trx := newTransceivable(NewConnection(conn), Settings{
+		trx := newTransceivable(NewConnection(conn), Settings{SubmitQueueSize: 1,
 			OnAllPDU: func(p pdu.PDU) (pdu.PDU, bool) {
 				if p.CanResponse() {
 					return p.GetResponse(), false
@@ -146,7 +146,7 @@ func receiveLifecyclePair(t *testing.T, server bool) (net.Conn, *transceivable, 
 	receiveLifecycleAwait(t, func() bool {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
-		for session := range srv.sessions["sys"] {
+		for _, session := range srv.sessions["sys"] {
 			trx = session.trx.Load()
 		}
 		return trx != nil
@@ -317,7 +317,7 @@ func TestLifecycleFramingErrorNackThenClose(t *testing.T) {
 						limited = &receiveLifecycleReadLimit{Conn: conn}
 						received := make(chan error, 8)
 						errorsReceived = received
-						trx = newTransceivable(NewConnection(limited), Settings{OnReceivingError: func(err error) { received <- err }}, nil)
+						trx = newTransceivable(NewConnection(limited), Settings{SubmitQueueSize: 1, OnReceivingError: func(err error) { received <- err }}, nil)
 						trx.start()
 					}
 					t.Cleanup(func() { _ = peer.Close(); _ = trx.Close() })
@@ -374,7 +374,7 @@ func TestLifecycleMalformedResponseRetiresWindowWithError(t *testing.T) {
 	errorsReceived := make(chan error, 8)
 	responses := make(chan Response, 2)
 	store := NewDefaultStore()
-	trx := newTransceivable(NewConnection(conn), Settings{
+	trx := newTransceivable(NewConnection(conn), Settings{SubmitQueueSize: 1,
 		OnReceivingError: func(err error) { errorsReceived <- err },
 		WindowedRequestTracking: &WindowedRequestTracking{
 			MaxWindowSize: 1, StoreAccessTimeOut: time.Second,
@@ -411,11 +411,16 @@ func TestLifecycleMalformedResponseRetiresWindowWithError(t *testing.T) {
 	case <-time.After(receiveLifecycleWait):
 		t.Fatal("malformed response did not retire the matching window request")
 	}
+	if n := trx.Stats().RequestsOutstanding; n != 0 {
+		t.Fatalf("local window after malformed response = %d, want zero", n)
+	}
+	// Completion precedes backend cleanup. The next exchange proves that
+	// the reader has finished handling the response, including its deletion.
+	receiveLifecycleContinues(t, peer)
 	size, err := store.Length(context.Background())
 	if err != nil || size != 0 {
 		t.Fatalf("window after malformed response = %d, %v; want zero", size, err)
 	}
-	receiveLifecycleContinues(t, peer)
 }
 
 func TestServerLifecycleMalformedResponseReportsAndContinues(t *testing.T) {
@@ -430,7 +435,7 @@ func TestLifecycleMalformedResponseWithoutWindowEntryReportsAndContinues(t *test
 	errorsReceived := make(chan error, 8)
 	var completed atomic.Int32
 	store := NewDefaultStore()
-	trx := newTransceivable(NewConnection(conn), Settings{
+	trx := newTransceivable(NewConnection(conn), Settings{SubmitQueueSize: 1,
 		OnReceivingError: func(err error) { errorsReceived <- err },
 		WindowedRequestTracking: &WindowedRequestTracking{
 			MaxWindowSize: 1, StoreAccessTimeOut: time.Second, EnableAutoRespond: true,
@@ -507,13 +512,13 @@ func TestLifecycleFailedConnectionReportsEveryQueuedPDU(t *testing.T) {
 				receiveLifecycleAwait(t, func() bool {
 					srv.mu.Lock()
 					defer srv.mu.Unlock()
-					for session := range srv.sessions["sys"] {
+					for _, session := range srv.sessions["sys"] {
 						trx = session.trx.Load()
 					}
 					return trx != nil
 				}, "server session was not registered")
 			} else {
-				trx = newTransceivable(NewConnection(gate), Settings{OnSubmitError: func(p pdu.PDU, err error) {
+				trx = newTransceivable(NewConnection(gate), Settings{SubmitQueueSize: 1, OnSubmitError: func(p pdu.PDU, err error) {
 					errorsReceived <- struct {
 						p   pdu.PDU
 						err error
@@ -526,7 +531,7 @@ func TestLifecycleFailedConnectionReportsEveryQueuedPDU(t *testing.T) {
 			first, queued := pdu.NewDeliverSM(), pdu.NewDeliverSM()
 			submit := trx.Submit
 			if server {
-				submit = func(p pdu.PDU) error { return srv.SubmitToSystemID(context.Background(), "sys", p) }
+				submit = func(p pdu.PDU) error { _, err := srv.SubmitToSystemID(context.Background(), "sys", p); return err }
 			}
 			if err := submit(first); err != nil {
 				t.Fatal(err)
@@ -585,11 +590,11 @@ func TestServerLifecycleStopWaitsForActiveHandlerAfterWriteFailure(t *testing.T)
 			listener.conns <- gate
 			t.Cleanup(func() { _ = peer.Close() })
 			bindPipe(t, peer, pdu.Transceiver, data.SMPP_V34)
-			var session *serverSession
+			var session *ServerSession
 			receiveLifecycleAwait(t, func() bool {
 				srv.mu.Lock()
 				defer srv.mu.Unlock()
-				for bound := range srv.sessions["sys"] {
+				for _, bound := range srv.sessions["sys"] {
 					session = bound
 				}
 				return session != nil
@@ -597,7 +602,7 @@ func TestServerLifecycleStopWaitsForActiveHandlerAfterWriteFailure(t *testing.T)
 			receiveLifecycleWrite(t, peer, receiveLifecycleMarshal(t, pdu.NewSubmitSM()))
 			receiveLifecycleSignal(t, entered, "handler did not start")
 			gate.armed.Store(true)
-			if err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
+			if _, err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
 				t.Fatal(err)
 			}
 			receiveLifecycleSignal(t, gate.entered, "outbound failure did not start")
@@ -693,7 +698,7 @@ func TestServerLifecycleEncodeFailureLeavesSessionUsable(t *testing.T) {
 	invalid := pdu.NewDeliverSM().(*pdu.DeliverSM)
 	invalid.ServiceType = "a\x00b"
 	invalid.SetSequenceNumber(61)
-	err := srv.SubmitToSystemID(context.Background(), "sys", invalid)
+	_, err := srv.SubmitToSystemID(context.Background(), "sys", invalid)
 	var encodeErr *pdu.EncodeError
 	if !errors.Is(err, pdu.ErrEncode) || !errors.As(err, &encodeErr) || encodeErr.PDU != invalid {
 		t.Fatalf("encode failure = %v; want ErrEncode carrying the offending PDU", err)
@@ -707,7 +712,7 @@ func TestServerLifecycleEncodeFailureLeavesSessionUsable(t *testing.T) {
 	// partial bytes of the rejected PDU reached the wire.
 	valid := pdu.NewDeliverSM()
 	valid.SetSequenceNumber(62)
-	if err := srv.SubmitToSystemID(context.Background(), "sys", valid); err != nil {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", valid); err != nil {
 		t.Fatalf("valid submission after encode failure: %v", err)
 	}
 	frame := receiveLifecycleRead(t, peer)
@@ -761,7 +766,7 @@ func TestLifecycleHandlerResponseEncodeFailureHonorsCloseAfterFallback(t *testin
 		p   pdu.PDU
 		err error
 	}, 2)
-	trx := newTransceivable(NewConnection(conn), Settings{
+	trx := newTransceivable(NewConnection(conn), Settings{SubmitQueueSize: 1,
 		OnAllPDU: func(request pdu.PDU) (pdu.PDU, bool) {
 			if request.GetHeader().CommandID == data.SUBMIT_SM {
 				invalid.SetSequenceNumber(request.GetSequenceNumber())
@@ -812,7 +817,7 @@ func TestLifecycleNilResponseDoesNotWaitForOutboundCapacity(t *testing.T) {
 			gate.armed.Store(true)
 			processed := make(chan int32, 2)
 			handler := func(p pdu.PDU) (pdu.PDU, bool) { processed <- p.GetSequenceNumber(); return nil, false }
-			settings := Settings{OnAllPDU: handler}
+			settings := Settings{SubmitQueueSize: 1, OnAllPDU: handler}
 			var store RequestStore
 			if window {
 				store = NewDefaultStore()
@@ -878,11 +883,11 @@ func TestServerLifecycleNilResponseDoesNotWaitForOutboundCapacity(t *testing.T) 
 	receiveLifecycleAwait(t, func() bool { return len(srv.GetSystemIDStatus("sys")) == 1 }, "server session was not registered")
 	gate.armed.Store(true)
 	t.Cleanup(func() { close(gate.release); _ = peer.Close() })
-	if err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
 		t.Fatal(err)
 	}
 	receiveLifecycleSignal(t, gate.entered, "server outbound writer did not block")
-	if err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
+	if _, err := srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()); err != nil {
 		t.Fatal(err)
 	}
 	first, second := pdu.NewSubmitSM(), pdu.NewSubmitSM()

@@ -2,9 +2,12 @@ package gosmpp
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"time"
 
 	"github.com/gomaja/go-smpp/data"
@@ -74,11 +77,18 @@ type Connector interface {
 }
 
 type connector struct {
-	dialer       Dialer
-	auth         Auth
-	bindingType  pdu.BindingType
-	addressRange pdu.AddressRange
-	bindTimeout  time.Duration
+	dialer                        Dialer
+	auth                          Auth
+	bindingType                   pdu.BindingType
+	addressRange                  pdu.AddressRange
+	bindTimeout                   time.Duration
+	dialTimeout, handshakeTimeout time.Duration
+	tlsConfig                     *tls.Config
+	interfaceVersion              byte
+	allowUnadvertised             bool
+	readBufferSize                int
+	newGenerator                  func() SequenceGenerator
+	invalid                       bool
 }
 
 func (c *connector) GetBindType() pdu.BindingType {
@@ -92,7 +102,11 @@ func (c *connector) Connect() (conn *Connection, err error) {
 // ConnectContext authenticates a connection and permits cancellation of both
 // dialing and bind I/O. A late connection from a canceled dial is closed.
 func (c *connector) ConnectContext(ctx context.Context) (*Connection, error) {
-	return connectContext(ctx, c.dialer, c.auth.SMSC, newBindRequest(c.auth, c.bindingType, c.addressRange), c.bindTimeout)
+	req := newBindRequest(c.auth, c.bindingType, c.addressRange)
+	if c.interfaceVersion != 0 {
+		req.InterfaceVersion = c.interfaceVersion
+	}
+	return c.connect(ctx, req)
 }
 
 func connect(dialer Dialer, addr string, bindReq *pdu.BindRequest) (c *Connection, err error) {
@@ -100,15 +114,79 @@ func connect(dialer Dialer, addr string, bindReq *pdu.BindRequest) (c *Connectio
 }
 
 func connectContext(ctx context.Context, dialer Dialer, addr string, bindReq *pdu.BindRequest, timeout time.Duration) (c *Connection, err error) {
+	return (&connector{auth: Auth{SMSC: addr}, dialer: dialer, bindTimeout: timeout}).connect(ctx, bindReq)
+}
+
+func isNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Func, reflect.Interface, reflect.Map, reflect.Slice, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
+}
+
+func boundedContext(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d > 0 {
+		return context.WithTimeout(ctx, d)
+	}
+	return ctx, func() {}
+}
+
+func (cfg *connector) connect(ctx context.Context, bindReq *pdu.BindRequest) (c *Connection, err error) {
+	if cfg.invalid || isNil(cfg.dialer) || isNil(ctx) || bindReq == nil || cfg.dialTimeout < 0 || cfg.bindTimeout < 0 || cfg.handshakeTimeout < 0 || cfg.readBufferSize < 0 {
+		return nil, errors.New("invalid connector configuration")
+	}
+	timeout := cfg.bindTimeout
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	conn, err := dialConnection(ctx, dialer, addr)
+	var g SequenceGenerator = NewSequenceGenerator(1)
+	if cfg.newGenerator != nil {
+		g = cfg.newGenerator()
+	}
+	if isNil(g) {
+		return nil, errors.New("nil sequence generator")
+	}
+	seq, err := g.Next()
+	if err != nil {
+		return nil, err
+	}
+	if seq <= 0 {
+		return nil, ErrSequenceExhausted
+	}
+	bindReq.SetSequenceNumber(seq)
+	dialCtx, cancelDial := boundedContext(ctx, cfg.dialTimeout)
+	conn, err := dialConnection(dialCtx, cfg.dialer, cfg.auth.SMSC)
+	cancelDial()
 	if err != nil {
 		return
 	}
 
-	c = NewConnection(conn)
+	if isNil(conn) {
+		return nil, errors.New("dialer returned nil connection")
+	}
+	if cfg.tlsConfig != nil {
+		config := cfg.tlsConfig.Clone()
+		if config.ServerName == "" {
+			config.ServerName, _, _ = net.SplitHostPort(cfg.auth.SMSC)
+		}
+		client := tls.Client(conn, config)
+		tlsCtx, cancel := boundedContext(ctx, cfg.handshakeTimeout)
+		err = client.HandshakeContext(tlsCtx)
+		cancel()
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		conn = client
+	}
+	c = NewConnectionWithOptions(conn, ConnectionOptions{ReadBufferSize: cfg.readBufferSize})
+	c.generator = g
+	c.clientID = bindReq.SystemID
 	cancelDone := make(chan struct{})
 	stopCancellation := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
@@ -127,6 +205,7 @@ func connectContext(ctx context.Context, dialer Dialer, addr string, bindReq *pd
 			err = context.DeadlineExceeded
 		}
 		if err != nil {
+			c = nil
 			_ = conn.Close()
 		}
 	}()
@@ -176,23 +255,33 @@ func connectContext(ctx context.Context, dialer Dialer, addr string, bindReq *pd
 	// SMPP v3.4 §4.3.1 permits a NULL sequence when the original PDU
 	// cannot be decoded. During bind this still carries the failure status.
 	if response.IsGNack() && (response.GetSequenceNumber() == 0 || response.GetSequenceNumber() == bindReq.GetSequenceNumber()) {
-		return c, BindError{CommandStatus: response.GetHeader().CommandStatus}
+		return nil, BindError{CommandStatus: response.GetHeader().CommandStatus}
 	}
 	// SMPP v3.4 §§3.2.1, 5.1.4: responses preserve the request's sequence.
 	if response.GetSequenceNumber() != bindReq.GetSequenceNumber() {
-		return c, fmt.Errorf("unexpected bind response sequence number %d, want %d", response.GetSequenceNumber(), bindReq.GetSequenceNumber())
-	}
-	// SMPP v3.4 §4.3.1: generic_nack rejects the original request. Preserve
-	// all failure statuses instead of waiting for a successful bind response.
-	if response.IsGNack() || response.GetHeader().CommandStatus != data.ESME_ROK {
-		return c, BindError{CommandStatus: response.GetHeader().CommandStatus}
+		return nil, fmt.Errorf("unexpected bind response sequence number %d, want %d: %w", response.GetSequenceNumber(), bindReq.GetSequenceNumber(), ErrUnexpectedResponse)
 	}
 	expectedCommand := bindReq.GetResponse().GetHeader().CommandID
 	// SMPP v3.4 §§4.1.2, 4.1.4, 4.1.6: each bind has its own response.
 	resp, ok := response.(*pdu.BindResp)
 	if !ok || response.GetHeader().CommandID != expectedCommand {
-		return c, fmt.Errorf("unexpected bind response command ID %s, want %s", response.GetHeader().CommandID, expectedCommand)
+		return nil, fmt.Errorf("unexpected bind response command ID %s, want %s: %w", response.GetHeader().CommandID, expectedCommand, ErrUnexpectedResponse)
 	}
+	if !resp.IsOk() {
+		return nil, BindError{CommandStatus: resp.CommandStatus}
+	}
+	// SMPP v3.4 §§3.4, 5.3.2.25. An absent version implies legacy support.
+	v := bindReq.InterfaceVersion
+	caps := PeerCapabilities{RequestedVersion: v, EffectiveVersion: min(v, 0x33), OptionalParams: cfg.allowUnadvertised && v >= data.SMPP_V34}
+	if field, exists := resp.GetOptionalParam(pdu.TagScInterfaceVersion); exists {
+		if len(field.Data) != 1 {
+			return nil, fmt.Errorf("sc_interface_version length: %w", ErrUnexpectedResponse)
+		}
+		caps.AdvertisedVersion = field.Data[0]
+		caps.EffectiveVersion = min(v, caps.AdvertisedVersion)
+		caps.OptionalParams = caps.EffectiveVersion >= data.SMPP_V34
+	}
+	c.capabilities = caps
 	c.systemID = resp.SystemID
 	err = conn.SetDeadline(time.Time{})
 
@@ -243,6 +332,10 @@ func TXConnector(dialer Dialer, auth Auth, opts ...connectorOption) Connector {
 		bindingType: pdu.Transmitter,
 	}
 	for _, opt := range opts {
+		if opt == nil {
+			c.invalid = true
+			continue
+		}
 		opt(c)
 	}
 	return c
@@ -256,6 +349,10 @@ func RXConnector(dialer Dialer, auth Auth, opts ...connectorOption) Connector {
 		bindingType: pdu.Receiver,
 	}
 	for _, opt := range opts {
+		if opt == nil {
+			c.invalid = true
+			continue
+		}
 		opt(c)
 	}
 	return c
@@ -269,6 +366,10 @@ func TRXConnector(dialer Dialer, auth Auth, opts ...connectorOption) Connector {
 		bindingType: pdu.Transceiver,
 	}
 	for _, opt := range opts {
+		if opt == nil {
+			c.invalid = true
+			continue
+		}
 		opt(c)
 	}
 	return c
@@ -283,10 +384,38 @@ func WithAddressRange(addressRange pdu.AddressRange) connectorOption {
 }
 
 // WithBindTimeout bounds writing the bind request and reading its response.
-// A non-positive timeout uses DefaultBindTimeout, shared with the server.
+// A zero timeout uses DefaultBindTimeout, shared with the server.
 // Dialing is controlled by the Dialer and is outside this timeout.
 func WithBindTimeout(timeout time.Duration) connectorOption {
 	return func(c *connector) {
 		c.bindTimeout = timeout
 	}
 }
+
+func WithDialTimeout(d time.Duration) connectorOption {
+	return func(c *connector) { c.dialTimeout = d }
+}
+
+func WithTLSConfig(config *tls.Config) connectorOption {
+	return func(c *connector) {
+		if config == nil {
+			c.invalid = true
+			return
+		}
+		c.tlsConfig = config.Clone()
+	}
+}
+
+func WithTLSHandshakeTimeout(d time.Duration) connectorOption {
+	return func(c *connector) { c.handshakeTimeout = d }
+}
+
+func WithInterfaceVersion(v byte) connectorOption {
+	return func(c *connector) { c.interfaceVersion = v }
+}
+
+func WithAllowUnadvertisedOptionalParams(allow bool) connectorOption {
+	return func(c *connector) { c.allowUnadvertised = allow }
+}
+
+func WithReadBufferSize(n int) connectorOption { return func(c *connector) { c.readBufferSize = n } }

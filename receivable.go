@@ -235,7 +235,7 @@ func (t *receivable) respond(request, p pdu.PDU, closing bool) bool {
 	buffer := pdu.NewBuffer(nil)
 	p.Marshal(buffer)
 	if err := buffer.Err(); err != nil {
-		encodeErr := &pdu.EncodeError{PDU: p, Err: err}
+		encodeErr := pdu.NewEncodeError(p, err)
 		if t.settings.OnSubmitError != nil {
 			invokeCallback(&t.callbacks, func() { t.settings.OnSubmitError(p, encodeErr) })
 		}

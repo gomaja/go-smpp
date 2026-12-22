@@ -20,7 +20,7 @@ func TestBindRequest(t *testing.T) {
 		validate(t, req.GetResponse(), "0000001180000001000000000000000d00", data.BIND_RECEIVER_RESP)
 
 		req.SystemID = "system_id_fake"
-		req.Password = "password"
+		req.Password = NewSecret("password")
 		req.SystemType = "only"
 		req.InterfaceVersion = 44
 		req.AddressRange.AddressRange = "emptY"
@@ -42,7 +42,7 @@ func TestBindRequest(t *testing.T) {
 		validate(t, req.GetResponse(), "0000001180000002000000000000000d00", data.BIND_TRANSMITTER_RESP)
 
 		req.SystemID = "system_id_fake"
-		req.Password = "password"
+		req.Password = NewSecret("password")
 		req.SystemType = "only"
 		req.InterfaceVersion = 44
 		req.AddressRange.AddressRange = "emptY"
@@ -64,7 +64,7 @@ func TestBindRequest(t *testing.T) {
 		validate(t, req.GetResponse(), "0000001180000009000000000000000d00", data.BIND_TRANSCEIVER_RESP)
 
 		req.SystemID = "system_id_fake"
-		req.Password = "password"
+		req.Password = NewSecret("password")
 		req.SystemType = "only"
 		req.InterfaceVersion = 44
 		req.AddressRange.AddressRange = "emptY"
@@ -108,19 +108,25 @@ func TestBindCredentialInteroperability(t *testing.T) {
 		t.Run(binding.String(), func(t *testing.T) {
 			p := NewBindRequest(binding)
 			p.SystemID = strings.Repeat("I", 128)
-			p.Password = strings.Repeat("P", 128)
+			p.Password = NewSecret(strings.Repeat("P", 128))
 			p.SystemType = strings.Repeat("T", 128)
 			p.AddressRange.AddressRange = strings.Repeat("R", 128)
 			b := NewBuffer(nil)
 			p.Marshal(b)
 			require.NoError(t, b.Err())
-			body := append([]byte(p.SystemID+"\x00"+p.Password+"\x00"+p.SystemType+"\x00"), 0x34, 0, 0)
+			body := append([]byte(p.SystemID+"\x00"+p.Password.Value()+"\x00"+p.SystemType+"\x00"), 0x34, 0, 0)
 			body = append(body, []byte(p.AddressRange.AddressRange+"\x00")...)
 			require.Equal(t, body, b.Bytes()[16:])
 			got, err := Parse(bytes.NewReader(b.Bytes()))
 			require.NoError(t, err)
 			require.Equal(t, p, got)
-			for _, field := range []*string{&p.SystemID, &p.Password, &p.SystemType, &p.AddressRange.AddressRange} {
+			p.Password = NewSecret("A\x00B")
+			invalid := NewBuffer(nil)
+			p.Marshal(invalid)
+			require.ErrorIs(t, invalid.Err(), ErrEncode)
+			require.Empty(t, invalid.Bytes())
+			p.Password = Secret{}
+			for _, field := range []*string{&p.SystemID, &p.SystemType, &p.AddressRange.AddressRange} {
 				old := *field
 				*field = "A\x00B"
 				invalid := NewBuffer(nil)

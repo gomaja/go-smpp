@@ -16,7 +16,6 @@ import (
 	"io"
 	"math/big"
 	"net"
-	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -85,7 +84,7 @@ func pipeDial(t *testing.T, l *pipeListener) net.Conn {
 }
 func pipeAccount(t *testing.T, srv *Server, bt pdu.BindingType, read time.Duration) {
 	t.Helper()
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{bt}, ReadTimeout: read, WriteTimeout: time.Second}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{bt}, ReadTimeout: read, WriteTimeout: time.Second}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -118,7 +117,7 @@ func bindPipe(t *testing.T, c net.Conn, bt pdu.BindingType, version byte) []byte
 	t.Helper()
 	r := pdu.NewBindRequest(bt)
 	r.SystemID = "sys"
-	r.Password = "pw"
+	r.Password = NewSecret("pw")
 	r.InterfaceVersion = version
 	r.SetSequenceNumber(72)
 	writeWire(t, c, r)
@@ -347,7 +346,7 @@ func TestServerErrorBindHeaderOnly(t *testing.T) {
 	c := pipeDial(t, l)
 	r := pdu.NewBindRequest(pdu.Transceiver)
 	r.SystemID = "sys"
-	r.Password = "wrong"
+	r.Password = NewSecret("wrong")
 	writeWire(t, c, r)
 	raw := readWire(t, c)
 	if len(raw) != 16 {
@@ -358,28 +357,29 @@ func TestServerErrorBindHeaderOnly(t *testing.T) {
 // Timing benchmarks cannot reliably prove constant-time comparison. Check the
 // security primitive as well as testing credential acceptance on the wire.
 func TestServerPasswordUsesConstantTimeCompare(t *testing.T) {
-	src, err := os.ReadFile("server.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := parser.ParseFile(token.NewFileSet(), "server.go", src, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	ast.Inspect(f, func(n ast.Node) bool {
-		c, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
+	for _, check := range []struct{ path, fn, call string }{{"server.go", "reserveSlot", "Equal"}, {"data/secret.go", "Equal", "ConstantTimeCompare"}} {
+		f, err := parser.ParseFile(token.NewFileSet(), check.path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
-		s, ok := c.Fun.(*ast.SelectorExpr)
-		if ok && s.Sel.Name == "ConstantTimeCompare" {
-			found = true
+		found := false
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != check.fn {
+				continue
+			}
+			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				if call, ok := node.(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == check.call {
+						found = true
+					}
+				}
+				return true
+			})
 		}
-		return true
-	})
-	if !found {
-		t.Fatal("password validation does not use ConstantTimeCompare")
+		if !found {
+			t.Errorf("%s: %s must call %s", check.path, check.fn, check.call)
+		}
 	}
 }
 func TestServerZeroReadTimeout(t *testing.T) {
@@ -431,7 +431,7 @@ func TestServerEmptyBindingListAllowsAll(t *testing.T) {
 	for _, bt := range []pdu.BindingType{pdu.Transmitter, pdu.Receiver, pdu.Transceiver} {
 		t.Run(bt.String(), func(t *testing.T) {
 			srv, l := pipeServer(t, ServerSettings{}, 0)
-			if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", ReadTimeout: time.Second, WriteTimeout: time.Second}); err != nil {
+			if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), ReadTimeout: time.Second, WriteTimeout: time.Second}); err != nil {
 				t.Fatal(err)
 			}
 			raw := bindPipe(t, pipeDial(t, l), bt, 0x34)
@@ -463,7 +463,7 @@ func TestServerConfigValidation(t *testing.T) {
 	}
 	srv := NewServer(ServerSettings{})
 	allowed := []pdu.BindingType{pdu.Receiver}
-	cfg := SystemIDConfig{SystemID: "sys", Password: "credentials-longer-than-spec", BindingTypes: allowed, EnquireLink: time.Second}
+	cfg := SystemIDConfig{SystemID: "sys", Password: NewSecret("credentials-longer-than-spec"), BindingTypes: allowed, EnquireLink: time.Second}
 	if err := srv.StartSystemID(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -534,7 +534,7 @@ func TestServerSubmitAfterBindHasRunningIO(t *testing.T) {
 func TestServerHousekeepingWithHandler(t *testing.T) {
 	srv, l := pipeServer(t, ServerSettings{}, 0)
 	calls := make(chan pdu.PDU, 10)
-	err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", WriteTimeout: time.Second, OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) { calls <- p; return p.GetResponse(), false }})
+	err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), WriteTimeout: time.Second, OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) { calls <- p; return p.GetResponse(), false }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -637,7 +637,7 @@ func TestServerConcurrentLifecycle(t *testing.T) {
 					return
 				}
 				req := pdu.NewBindRequest(pdu.Transceiver)
-				req.SystemID, req.Password = "sys", "pw"
+				req.SystemID, req.Password = "sys", NewSecret("pw")
 				b := pdu.NewBuffer(nil)
 				req.Marshal(b)
 				if _, err := c.Write(b.Bytes()); err == nil {
@@ -654,7 +654,7 @@ func TestServerConcurrentLifecycle(t *testing.T) {
 			defer wg.Done()
 			for range 8 {
 				srv.StopSystemID("sys")
-				if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw"}); err == nil {
+				if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}); err == nil {
 					srv.mu.Lock()
 					accounts = append(accounts, srv.credStore["sys"])
 					srv.mu.Unlock()
@@ -701,7 +701,7 @@ func TestServerConcurrentLifecycle(t *testing.T) {
 					return
 				}
 				req := pdu.NewBindRequest(pdu.Transceiver)
-				req.SystemID, req.Password = "sys", "pw"
+				req.SystemID, req.Password = "sys", NewSecret("pw")
 				b := pdu.NewBuffer(nil)
 				req.Marshal(b)
 				if _, err := c.Write(b.Bytes()); err == nil {
@@ -747,7 +747,7 @@ func checkServerAccountSlots(t *testing.T, srv *Server, accounts []*credentials)
 func FuzzServerFirstPDU(f *testing.F) {
 	req := pdu.NewBindRequest(pdu.Transceiver)
 	req.SystemID = "sys"
-	req.Password = "pw"
+	req.Password = NewSecret("pw")
 	b := pdu.NewBuffer(nil)
 	req.Marshal(b)
 	f.Add(b.Bytes())
@@ -797,7 +797,7 @@ func TestServerVersionGatesAllOptionalParameters(t *testing.T) {
 	for _, version := range []byte{0x33, 0x34} {
 		t.Run(fmt.Sprintf("%x", version), func(t *testing.T) {
 			srv, l := pipeServer(t, ServerSettings{}, 0)
-			cfg := SystemIDConfig{SystemID: "sys", Password: "pw", WriteTimeout: time.Second, OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) {
+			cfg := SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), WriteTimeout: time.Second, OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) {
 				r := p.GetResponse()
 				r.RegisterOptionalParam(pdu.NewFieldUint8(pdu.TagMoreMessagesToSend, 1))
 				return r, false
@@ -883,7 +883,7 @@ func TestServerOwnNonEmptyIdentifierWire(t *testing.T) {
 func TestServerSubmitErrorHasContext(t *testing.T) {
 	errs := make(chan error, 10)
 	srv, l := pipeServer(t, ServerSettings{OnError: func(err error) { errs <- err }}, 0)
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", WriteTimeout: 20 * time.Millisecond}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), WriteTimeout: 20 * time.Millisecond}); err != nil {
 		t.Fatal(err)
 	}
 	c := pipeDial(t, l)
@@ -959,7 +959,7 @@ func (c *observeDeadlineConn) Write(b []byte) (int, error) {
 func TestServerDeadlineSetupSerializedWithWrite(t *testing.T) {
 	srv, l := pipeServer(t, ServerSettings{}, 0)
 	received := make(chan struct{})
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", WriteTimeout: time.Second, OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) { close(received); return p.GetResponse(), false }}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), WriteTimeout: time.Second, OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) { close(received); return p.GetResponse(), false }}); err != nil {
 		t.Fatal(err)
 	}
 	c, peer := net.Pipe()
@@ -1037,7 +1037,7 @@ func TestServerTLSBindAndStop(t *testing.T) {
 
 func TestServerFramingErrorNacksAndClosesWithoutWriteDeadline(t *testing.T) {
 	srv, l := pipeServer(t, ServerSettings{}, 0)
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", MaxSessions: 1}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), MaxSessions: 1}); err != nil {
 		t.Fatal(err)
 	}
 	c := pipeDial(t, l)
@@ -1077,7 +1077,7 @@ func TestServerRegistrationRequiresStartedTransceivable(t *testing.T) {
 
 func TestServerLongESMECredentials(t *testing.T) {
 	srv, l := pipeServer(t, ServerSettings{}, 0)
-	cfg := SystemIDConfig{SystemID: strings.Repeat("s", 32), Password: strings.Repeat("p", 32)}
+	cfg := SystemIDConfig{SystemID: strings.Repeat("s", 32), Password: NewSecret(strings.Repeat("p", 32))}
 	if err := srv.StartSystemID(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -1095,7 +1095,7 @@ func TestServerLongESMECredentials(t *testing.T) {
 func TestServerConcurrentSlotCap(t *testing.T) {
 	srv, l := pipeServer(t, ServerSettings{}, 0)
 	const limit = 4
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", MaxSessions: limit}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), MaxSessions: limit}); err != nil {
 		t.Fatal(err)
 	}
 	var clients, attempted sync.WaitGroup
@@ -1112,7 +1112,7 @@ func TestServerConcurrentSlotCap(t *testing.T) {
 			l.conns <- s
 			request := pdu.NewBindRequest(pdu.Transceiver)
 			request.SystemID = "sys"
-			request.Password = "pw"
+			request.Password = NewSecret("pw")
 			b := pdu.NewBuffer(nil)
 			request.Marshal(b)
 			status := uint32(data.ESME_RSYSERR)

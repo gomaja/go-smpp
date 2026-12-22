@@ -127,7 +127,7 @@ func FuzzParse(f *testing.F) {
 	for _, binding := range []BindingType{Receiver, Transmitter, Transceiver} {
 		p := NewBindRequest(binding)
 		p.SystemID = string(bytes.Repeat([]byte{'I'}, 128))
-		p.Password = string(bytes.Repeat([]byte{'P'}, 128))
+		p.Password = NewSecret(string(bytes.Repeat([]byte{'P'}, 128)))
 		wire := NewBuffer(nil)
 		p.Marshal(wire)
 		if wire.Err() != nil {

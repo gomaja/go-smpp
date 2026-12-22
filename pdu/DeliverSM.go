@@ -37,7 +37,7 @@ func NewDeliverSM() PDU {
 		ScheduleDeliveryTime: data.DFLT_SCHEDULE,
 		ValidityPeriod:       data.DFLT_VALIDITY,
 		RegisteredDelivery:   data.DFLT_REG_DELIVERY,
-		ReplaceIfPresentFlag: data.DFTL_REPLACE_IFP,
+		ReplaceIfPresentFlag: data.DFLT_REPLACE_IFP,
 		Message:              message,
 	}
 	c.CommandID = data.DELIVER_SM

@@ -16,7 +16,13 @@ type Address struct {
 
 // NewAddress returns new address with default max length.
 func NewAddress() Address {
-	return Address{ton: data.GetDefaultTon(), npi: data.GetDefaultNpi()}
+	return NewAddressWithDefaults(data.DefaultAddressDefaults())
+}
+
+type AddressDefaults = data.AddressDefaults
+
+func NewAddressWithDefaults(d AddressDefaults) Address {
+	return Address{ton: d.TON, npi: d.NPI}
 }
 
 // NewAddressWithAddr returns new address.

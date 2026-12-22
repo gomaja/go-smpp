@@ -82,7 +82,7 @@ func openBindPipe(t *testing.T, timeout time.Duration, writeErr error) (net.Conn
 	serverConn, peer := net.Pipe()
 	observed := &openBindDeadlineConn{Conn: serverConn, writeErr: writeErr}
 	srv := NewServer(ServerSettings{SystemID: "smsc", BindTimeout: timeout})
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw"}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}); err != nil {
 		t.Fatal(err)
 	}
 	session := newServerSession(observed, srv)
@@ -233,7 +233,7 @@ func TestServerOpenBindEnquireLinkWriteTimeout(t *testing.T) {
 // must be answered before the peer sends bind_transceiver.
 func TestServerOpenBindEnquireLinkTCP(t *testing.T) {
 	srv, addr := startTestServer(t, ServerSettings{SystemID: "smsc", BindTimeout: time.Second})
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw"}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}); err != nil {
 		t.Fatal(err)
 	}
 	peer, err := net.DialTimeout("tcp", addr, testBindWait)

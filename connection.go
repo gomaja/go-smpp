@@ -87,7 +87,7 @@ func (c *Connection) writePDU(p pdu.PDU) (n int, err error) {
 	buf := pdu.NewBuffer(make([]byte, 0, 64))
 	p.Marshal(buf)
 	if err = buf.Err(); err != nil {
-		return 0, &pdu.EncodeError{PDU: p, Err: err}
+		return 0, pdu.NewEncodeError(p, err)
 	}
 	n, err = c.conn.Write(buf.Bytes())
 	if err == nil && n != buf.Len() {

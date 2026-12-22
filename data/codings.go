@@ -114,13 +114,13 @@ func (c *CustomEncoding) EncodeSplit(text string, octetLimit uint) ([][]byte, er
 }
 
 // Alphabet conversion is owned by go-sms (TS 23.038 §§6.2.1–6.2.1.1).
-type gsm7bit struct{}
+type gsm7bit byte
 
-func (*gsm7bit) Encode(text string) ([]byte, error) {
+func (gsm7bit) Encode(text string) ([]byte, error) {
 	return encodeGSM7(text)
 }
 
-func (*gsm7bit) Decode(src []byte) (string, error) {
+func (gsm7bit) Decode(src []byte) (string, error) {
 	return decodeGSM7(src)
 }
 
@@ -137,14 +137,14 @@ func decodeGSM7(src []byte) (string, error) {
 	return string(text), err
 }
 
-func (*gsm7bit) DataCoding() byte { return GSM7BITCoding }
+func (gsm7bit) DataCoding() byte { return GSM7BITCoding }
 
-func (c *gsm7bit) ShouldSplit(text string, octetLimit uint) bool {
+func (c gsm7bit) ShouldSplit(text string, octetLimit uint) bool {
 	septets, err := c.Encode(text)
 	return err == nil && uint(len(septets)) > octetLimit
 }
 
-func (c *gsm7bit) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
+func (c gsm7bit) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
 	parts, err := encodeSplit(c, text, octetLimit, tpdu.Alpha7Bit)
 	if err == nil && parts == nil {
 		parts = [][]byte{}
@@ -152,9 +152,9 @@ func (c *gsm7bit) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
 	return parts, err
 }
 
-type gsm7bitPacked struct{}
+type gsm7bitPacked byte
 
-func (*gsm7bitPacked) Encode(text string) ([]byte, error) {
+func (gsm7bitPacked) Encode(text string) ([]byte, error) {
 	septets, err := encodeGSM7(text)
 	if err != nil {
 		return nil, err
@@ -165,7 +165,7 @@ func (*gsm7bitPacked) Encode(text string) ([]byte, error) {
 	return gsm7.Pack7BitCR(septets, 0)
 }
 
-func (*gsm7bitPacked) Decode(src []byte) (string, error) {
+func (gsm7bitPacked) Decode(src []byte) (string, error) {
 	septets, err := unpackGSM7(src, 0, -1)
 	if err != nil {
 		return "", err
@@ -173,14 +173,14 @@ func (*gsm7bitPacked) Decode(src []byte) (string, error) {
 	return decodeGSM7(septets)
 }
 
-func (*gsm7bitPacked) DataCoding() byte { return GSM7BITCoding }
+func (gsm7bitPacked) DataCoding() byte { return GSM7BITCoding }
 
-func (c *gsm7bitPacked) ShouldSplit(text string, octetLimit uint) bool {
+func (c gsm7bitPacked) ShouldSplit(text string, octetLimit uint) bool {
 	encoded, err := c.Encode(text)
 	return err == nil && uint(len(encoded)) > octetLimit
 }
 
-func (*gsm7bitPacked) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
+func (gsm7bitPacked) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
 	if octetLimit == 0 {
 		return nil, fmt.Errorf("split limit must be positive")
 	}
@@ -223,9 +223,9 @@ func (*gsm7bitPacked) EncodeSplit(text string, octetLimit uint) ([][]byte, error
 	return parts, nil
 }
 
-type ascii struct{}
+type ascii byte
 
-func (*ascii) Encode(str string) ([]byte, error) {
+func (ascii) Encode(str string) ([]byte, error) {
 	// SMPP v3.4 §5.2.19: data_coding 1 is IA5 (ASCII), not UTF-8.
 	if !isASCII(str) {
 		return nil, fmt.Errorf("text cannot be represented in ASCII")
@@ -233,66 +233,66 @@ func (*ascii) Encode(str string) ([]byte, error) {
 	return []byte(str), nil
 }
 
-func (*ascii) Decode(data []byte) (string, error) {
+func (ascii) Decode(data []byte) (string, error) {
 	// Preserve received octets for peers using a different alphabet. Caller-
 	// selected ASCII text is still checked by Encode before transmission.
 	return string(data), nil
 }
 
-func (*ascii) DataCoding() byte { return ASCIICoding }
+func (ascii) DataCoding() byte { return ASCIICoding }
 
-func (*ascii) ShouldSplit(text string, octetLimit uint) bool {
+func (ascii) ShouldSplit(text string, octetLimit uint) bool {
 	return isASCII(text) && uint(len(text)) > octetLimit
 }
 
-func (c *ascii) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
+func (c ascii) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
 	return encodeSplit(c, text, octetLimit, tpdu.Alpha8Bit)
 }
 
-type iso88591 struct{}
+type iso88591 byte
 
-func (*iso88591) Encode(str string) ([]byte, error) {
+func (iso88591) Encode(str string) ([]byte, error) {
 	return encode(str, charmap.ISO8859_1.NewEncoder())
 }
 
-func (*iso88591) Decode(data []byte) (string, error) {
+func (iso88591) Decode(data []byte) (string, error) {
 	return decode(data, charmap.ISO8859_1.NewDecoder())
 }
 
-func (*iso88591) DataCoding() byte { return LATIN1Coding }
+func (iso88591) DataCoding() byte { return LATIN1Coding }
 
-func (c *iso88591) ShouldSplit(text string, octetLimit uint) bool {
+func (c iso88591) ShouldSplit(text string, octetLimit uint) bool {
 	encoded, err := c.Encode(text)
 	return err == nil && uint(len(encoded)) > octetLimit
 }
 
-func (c *iso88591) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
+func (c iso88591) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
 	return encodeSplit(c, text, octetLimit, tpdu.Alpha8Bit)
 }
 
-type binary8bit1 struct{}
+type binary8bit1 byte
 
-func (*binary8bit1) Encode(_ string) ([]byte, error) {
+func (binary8bit1) Encode(_ string) ([]byte, error) {
 	return []byte{}, ErrNotImplEncode
 }
 
-func (*binary8bit1) Decode(_ []byte) (string, error) {
+func (binary8bit1) Decode(_ []byte) (string, error) {
 	return "", ErrNotImplDecode
 }
 
-func (*binary8bit1) DataCoding() byte { return BINARY8BIT1Coding }
+func (binary8bit1) DataCoding() byte { return BINARY8BIT1Coding }
 
-type binary8bit2 struct{}
+type binary8bit2 byte
 
-func (*binary8bit2) Encode(_ string) ([]byte, error) {
+func (binary8bit2) Encode(_ string) ([]byte, error) {
 	return []byte{}, ErrNotImplEncode
 }
 
-func (*binary8bit2) Decode(_ []byte) (string, error) {
+func (binary8bit2) Decode(_ []byte) (string, error) {
 	return "", ErrNotImplDecode
 }
 
-func (*binary8bit2) DataCoding() byte { return BINARY8BIT2Coding }
+func (binary8bit2) DataCoding() byte { return BINARY8BIT2Coding }
 
 // opaque8bit preserves an SMPP alphabet for which no text codec is available.
 // Its character boundaries are unknown, so it must not advertise Splitter.
@@ -306,51 +306,51 @@ func (*opaque8bit) Decode([]byte) (string, error) { return "", ErrNotImplDecode 
 
 func (c *opaque8bit) DataCoding() byte { return c.coding }
 
-type iso88595 struct{}
+type iso88595 byte
 
-func (*iso88595) Encode(str string) ([]byte, error) {
+func (iso88595) Encode(str string) ([]byte, error) {
 	return encode(str, charmap.ISO8859_5.NewEncoder())
 }
 
-func (*iso88595) Decode(data []byte) (string, error) {
+func (iso88595) Decode(data []byte) (string, error) {
 	return decode(data, charmap.ISO8859_5.NewDecoder())
 }
 
-func (*iso88595) DataCoding() byte { return CYRILLICCoding }
+func (iso88595) DataCoding() byte { return CYRILLICCoding }
 
-func (c *iso88595) ShouldSplit(text string, octetLimit uint) bool {
+func (c iso88595) ShouldSplit(text string, octetLimit uint) bool {
 	encoded, err := c.Encode(text)
 	return err == nil && uint(len(encoded)) > octetLimit
 }
 
-func (c *iso88595) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
+func (c iso88595) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
 	return encodeSplit(c, text, octetLimit, tpdu.Alpha8Bit)
 }
 
-type iso88598 struct{}
+type iso88598 byte
 
-func (*iso88598) Encode(str string) ([]byte, error) {
+func (iso88598) Encode(str string) ([]byte, error) {
 	return encode(str, charmap.ISO8859_8.NewEncoder())
 }
 
-func (*iso88598) Decode(data []byte) (string, error) {
+func (iso88598) Decode(data []byte) (string, error) {
 	return decode(data, charmap.ISO8859_8.NewDecoder())
 }
 
-func (*iso88598) DataCoding() byte { return HEBREWCoding }
+func (iso88598) DataCoding() byte { return HEBREWCoding }
 
-func (c *iso88598) ShouldSplit(text string, octetLimit uint) bool {
+func (c iso88598) ShouldSplit(text string, octetLimit uint) bool {
 	encoded, err := c.Encode(text)
 	return err == nil && uint(len(encoded)) > octetLimit
 }
 
-func (c *iso88598) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
+func (c iso88598) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
 	return encodeSplit(c, text, octetLimit, tpdu.Alpha8Bit)
 }
 
-type ucs2 struct{ strict bool }
+type ucs2 bool
 
-func (c *ucs2) Encode(text string) ([]byte, error) {
+func (c ucs2) Encode(text string) ([]byte, error) {
 	// Validate before rune conversion can replace malformed UTF-8 (RFC 3629 §3).
 	if !utf8.ValidString(text) {
 		return nil, fmt.Errorf("text is not valid UTF-8")
@@ -358,71 +358,51 @@ func (c *ucs2) Encode(text string) ([]byte, error) {
 	if text == "" {
 		return []byte{}, nil
 	}
-	if c.strict {
+	if c {
 		return smsucs2.Encode([]rune(text))
 	}
 	return smsucs2.EncodeUTF16([]rune(text))
 }
 
-func (*ucs2) Decode(src []byte) (string, error) {
+func (ucs2) Decode(src []byte) (string, error) {
 	text, err := smsucs2.Decode(src)
 	return string(text), err
 }
 
-func (c *ucs2) ShouldSplit(text string, octetLimit uint) (shouldSplit bool) {
+func (c ucs2) ShouldSplit(text string, octetLimit uint) (shouldSplit bool) {
 	encoded, err := c.Encode(text)
 	return err == nil && uint(len(encoded)) > octetLimit
 }
 
-func (c *ucs2) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
+func (c ucs2) EncodeSplit(text string, octetLimit uint) ([][]byte, error) {
 	return encodeSplit(c, text, octetLimit, tpdu.AlphaUCS2)
 }
 
-func (*ucs2) DataCoding() byte { return UCS2Coding }
+func (ucs2) DataCoding() byte { return UCS2Coding }
 
-var (
-	defaultGSM7 = &gsm7bit{}
-
-	// GSM7BIT selects the SMSC-default codec, initially unpacked GSM7. A packed
-	// replacement makes FromDataCoding(0) packed. Nil selects the initial codec.
-	// Legacy packed PDU paths borrow its alphabet with packing removed;
-	// configure before concurrent use.
-	GSM7BIT Encoding = defaultGSM7
-
-	// GSM7BITPACKED is packed gsm-7bit encoding.
-	// Most of SMSC(s) use unpack version.
-	// Should be tested before using.
-	GSM7BITPACKED Encoding = &gsm7bitPacked{}
-
-	// ASCII is ascii encoding.
-	ASCII Encoding = &ascii{}
-
-	// BINARY8BIT1 is binary 8-bit encoding.
-	BINARY8BIT1 Encoding = &binary8bit1{}
-
-	// LATIN1 encoding.
-	LATIN1 Encoding = &iso88591{}
-
-	// BINARY8BIT2 is binary 8-bit encoding.
-	BINARY8BIT2 Encoding = &binary8bit2{}
-
-	// CYRILLIC encoding.
-	CYRILLIC Encoding = &iso88595{}
-
-	// HEBREW encoding.
-	HEBREW Encoding = &iso88598{}
+// The built-in codecs are typed constants. Each codec has its own method
+// set, so opaque binary codecs do not accidentally implement Splitter.
+const (
+	GSM7BIT       gsm7bit       = 0
+	GSM7BITPACKED gsm7bitPacked = 0
+	ASCII         ascii         = 0
+	BINARY8BIT1   binary8bit1   = 0
+	LATIN1        iso88591      = 0
+	BINARY8BIT2   binary8bit2   = 0
+	CYRILLIC      iso88595      = 0
+	HEBREW        iso88598      = 0
 
 	// UCS2 is UTF-16BE without a BOM, including surrogate pairs for scalars
 	// above U+FFFF. This interoperability extension carries SMPP data_coding
 	// 0x08 (SMPP v3.4 §5.2.19); it is not strict UCS2. Use UCS2Strict for the
 	// 16-bit alphabet of TS 23.038 §6.2.3. Both decoders accept UTF-16 pairs
 	// and return go-sms errors and any decoded prefix for malformed input.
-	UCS2 Encoding = &ucs2{}
+	UCS2 ucs2 = false
 
 	// UCS2Strict encodes the strict UCS2 alphabet of TS 23.038 §6.2.3,
 	// rejecting scalars above U+FFFF. It carries the same SMPP coding 0x08
 	// and has the same tolerant UTF-16BE decoder as UCS2.
-	UCS2Strict Encoding = &ucs2{strict: true}
+	UCS2Strict ucs2 = true
 )
 
 var codingMap = map[byte]Encoding{
@@ -435,12 +415,26 @@ var codingMap = map[byte]Encoding{
 	UCS2Coding:        UCS2,
 }
 
-// FromDataCoding returns encoding from DataCoding value.
+// CodecProfile selects an SMSC's default alphabet. Pass it by value and use
+// a concurrency-safe codec when sharing it. Its zero value uses unpacked GSM7.
+type CodecProfile struct{ DefaultAlphabet Encoding }
+
+func DefaultCodecProfile() CodecProfile { return CodecProfile{DefaultAlphabet: GSM7BIT} }
+
+func (p CodecProfile) DefaultGSM7() Encoding {
+	if p.DefaultAlphabet != nil {
+		return p.DefaultAlphabet
+	}
+	return GSM7BIT
+}
+
+func FromDataCoding(code byte) Encoding { return DefaultCodecProfile().FromDataCoding(code) }
+
 // SMPP v3.4 Issue 1.2 section 5.2.19 defines 0x00 as the SMSC Default
-// Alphabet; this package maps it to the current GSM7BIT for compatibility.
-func FromDataCoding(code byte) (enc Encoding) {
+// Alphabet. Preserve the on-wire octet even if the codec has a different one.
+func (p CodecProfile) FromDataCoding(code byte) Encoding {
 	if code == SMSCDefaultCoding {
-		underlying := DefaultGSM7()
+		underlying := p.DefaultGSM7()
 		if underlying.DataCoding() != code {
 			return NewCustomEncoding(code, underlying)
 		}
@@ -456,7 +450,7 @@ func FromDataCoding(code byte) (enc Encoding) {
 	case 0x05, 0x09, 0x0a, 0x0d, 0x0e:
 		return &opaque8bit{coding: code}
 	}
-	underlying := DefaultGSM7()
+	underlying := p.DefaultGSM7()
 	// Preserve SMPP's direct reserved values 0x0b, 0x0c and 0x0f exactly.
 	if code < 0x10 {
 		return NewCustomEncoding(code, underlying)

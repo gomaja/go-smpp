@@ -95,7 +95,7 @@ func FuzzGSM7RoundTrip(f *testing.F) {
 				// Unpack7BitCR retains both. Exact counts still recover text.
 				expectedText += "\r"
 			}
-			encoding := GSM7BIT
+			var encoding Encoding = GSM7BIT
 			if packed {
 				encoding = GSM7BITPACKED
 			}
@@ -290,7 +290,7 @@ func referenceGSM7Pack(septets []byte, fill uint8) []byte {
 func TestGSM7PackedSplitPacksFillDirectly(t *testing.T) {
 	for _, count := range []int{7, 8, 15, 16, 23, 24, 152, 153} {
 		text := strings.Repeat("A", count)
-		parts, err := GSM7BITPACKED.(Splitter).EncodeSplit(text, 134)
+		parts, err := GSM7BITPACKED.EncodeSplit(text, 134)
 		if err != nil || len(parts) != 1 {
 			t.Fatalf("count=%d segments=%d err=%v", count, len(parts), err)
 		}

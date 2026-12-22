@@ -2,78 +2,34 @@ package data_test
 
 import (
 	"bytes"
-	"context"
 	"errors"
-	"os"
-	"os/exec"
-	"runtime/debug"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gomaja/go-smpp/data"
 	"github.com/gomaja/go-sms/encoding/gsm7"
 	"github.com/gomaja/go-sms/encoding/ucs2"
 )
 
-func TestPackedCodecIndependentOfGSM7Variable(t *testing.T) {
-	saved := data.GSM7BIT
-	t.Cleanup(func() { data.GSM7BIT = saved })
-	data.GSM7BIT = data.ASCII
-	assertPackedAlphabet(t, "all")
+func TestPackedCodecIndependentOfProfile(t *testing.T) {
+	profile := data.CodecProfile{DefaultAlphabet: data.ASCII}
+	encoded, err := data.GSM7BITPACKED.Encode("@")
+	if err != nil || !bytes.Equal(encoded, []byte{0}) {
+		t.Errorf("packed Encode(@) = %x, %v; want 00", encoded, err)
+	}
+	decoded, err := data.GSM7BITPACKED.Decode([]byte{0})
+	if err != nil || decoded != "@" {
+		t.Errorf("packed Decode(00) = %q, %v; want @", decoded, err)
+	}
+	segments, err := data.GSM7BITPACKED.EncodeSplit("@", 1)
+	if err != nil || len(segments) != 1 || !bytes.Equal(segments[0], []byte{0}) {
+		t.Errorf("packed EncodeSplit(@) = %x, %v; want [00]", segments, err)
+	}
 
 	// The public fill/count helper retains its caller-selected alphabet.
-	text, err := data.DecodeGSM7Packed([]byte{0}, 0, 1)
+	text, err := profile.DecodeGSM7Packed([]byte{0}, 0, 1)
 	if err != nil || text != "\x00" {
 		t.Errorf("public helper = %q, %v; want ASCII NUL", text, err)
-	}
-}
-
-func assertPackedAlphabet(t *testing.T, operation string) {
-	t.Helper()
-	if operation == "encode" || operation == "all" {
-		encoded, err := data.GSM7BITPACKED.Encode("@")
-		if err != nil || !bytes.Equal(encoded, []byte{0}) {
-			t.Errorf("packed Encode(@) = %x, %v; want 00", encoded, err)
-		}
-	}
-	if operation == "decode" || operation == "all" {
-		text, err := data.GSM7BITPACKED.Decode([]byte{0})
-		if err != nil || text != "@" {
-			t.Errorf("packed Decode(00) = %q, %v; want @", text, err)
-		}
-	}
-	if operation == "split" || operation == "all" {
-		segments, err := data.GSM7BITPACKED.(data.Splitter).EncodeSplit("@", 1)
-		if err != nil || len(segments) != 1 || !bytes.Equal(segments[0], []byte{0}) {
-			t.Errorf("packed EncodeSplit(@) = %x, %v; want [00]", segments, err)
-		}
-	}
-}
-
-func TestPackedCodecSelfReassignment(t *testing.T) {
-	if operation := os.Getenv("SMPP_PACKED_REASSIGNMENT"); operation != "" {
-		// Bound a regression's stack use in the child, never in the suite.
-		debug.SetMaxStack(64 << 10)
-		data.GSM7BIT = data.GSM7BITPACKED
-		assertPackedAlphabet(t, operation)
-		return
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, operation := range []string{"encode", "decode", "split"} {
-		t.Run(operation, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, executable, "-test.run=^TestPackedCodecSelfReassignment$")
-			cmd.Env = append(os.Environ(), "SMPP_PACKED_REASSIGNMENT="+operation)
-			output, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("reassignment child: %v\n%s", err, output[:min(len(output), 1600)])
-			}
-		})
 	}
 }
 

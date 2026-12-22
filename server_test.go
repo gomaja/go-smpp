@@ -48,7 +48,7 @@ func bind(t *testing.T, addr, systemID, password string, bt pdu.BindingType) (ne
 
 	req := pdu.NewBindRequest(bt)
 	req.SystemID = systemID
-	req.Password = password
+	req.Password = NewSecret(password)
 
 	buf := pdu.NewBuffer(nil)
 	req.Marshal(buf)
@@ -79,7 +79,7 @@ func rawBind(t *testing.T, addr, systemID, password string, bt pdu.BindingType) 
 
 	req := pdu.NewBindRequest(bt)
 	req.SystemID = systemID
-	req.Password = password
+	req.Password = NewSecret(password)
 
 	buf := pdu.NewBuffer(nil)
 	req.Marshal(buf)
@@ -142,31 +142,31 @@ func currentSessions(t *testing.T, srv *Server, systemID string) int32 {
 func TestServerStartSystemID(t *testing.T) {
 	srv := NewServer(ServerSettings{Address: "127.0.0.1:0"})
 
-	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, MaxSessions: int(3), ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, MaxSessions: int(3), ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 	t.Run("storesCredentials", func(t *testing.T) {
 		cred, ok := srv.credStore["sys"]
 		require.True(t, ok)
-		require.Equal(t, "pw", cred.config.Password)
+		require.Equal(t, "pw", cred.config.Password.Value())
 		require.Equal(t, 3, cred.config.MaxSessions)
 		require.Equal(t, []pdu.BindingType{pdu.Transceiver}, cred.config.BindingTypes)
 		require.Equal(t, "sys", cred.config.SystemID)
 	})
 
 	t.Run("rejectsDuplicate", func(t *testing.T) {
-		err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "other", BindingTypes: []pdu.BindingType{pdu.Receiver}, MaxSessions: int(1), ReadTimeout: 0, WriteTimeout: 0, EnquireLink: 0})
+		err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("other"), BindingTypes: []pdu.BindingType{pdu.Receiver}, MaxSessions: int(1), ReadTimeout: 0, WriteTimeout: 0, EnquireLink: 0})
 		require.Error(t, err)
 
 		// The original registration must survive a rejected duplicate.
 		cred := srv.credStore["sys"]
-		require.Equal(t, "pw", cred.config.Password)
+		require.Equal(t, "pw", cred.config.Password.Value())
 		require.Equal(t, []pdu.BindingType{pdu.Transceiver}, cred.config.BindingTypes)
 	})
 }
 
 func TestServerBindRejections(t *testing.T) {
 	srv, addr := startTestServer(t, ServerSettings{})
-	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 	tests := []struct {
 		name     string
@@ -258,7 +258,7 @@ func TestServerBindRejectionsReportStructuredError(t *testing.T) {
 			})
 
 			maxSessions := tc.maxSessions
-			require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, MaxSessions: int(maxSessions), ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+			require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, MaxSessions: int(maxSessions), ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 			if tc.preBind {
 				_, resp := bind(t, addr, "sys", "pw", pdu.Transceiver)
@@ -275,7 +275,6 @@ func TestServerBindRejectionsReportStructuredError(t *testing.T) {
 			require.Equal(t, tc.systemID, bindErr.SystemID)
 			require.Equal(t, tc.binding, bindErr.BindingType)
 			require.Equal(t, tc.wantStatus, bindErr.CommandStatus)
-			require.Equal(t, tc.wantReason, bindErr.Reason)
 			require.Equal(t, tc.wantReason, bindErr.Error())
 			require.True(t, bindErr.BindDecoded)
 			require.True(t, bindErr.ResponseSent)
@@ -313,8 +312,7 @@ func TestServerBindRejectsNonBindFirstPDUWithStructuredError(t *testing.T) {
 	require.Empty(t, bindErr.SystemID)
 	require.False(t, bindErr.BindDecoded)
 	require.False(t, bindErr.ResponseSent)
-	require.Equal(t, "first message is not bind request", bindErr.Reason)
-	require.Equal(t, bindErr.Reason, bindErr.Error())
+	require.Equal(t, "first message is not bind request", bindErr.Error())
 }
 
 func TestServerBindParseFailureReportsStructuredError(t *testing.T) {
@@ -341,8 +339,8 @@ func TestServerBindParseFailureReportsStructuredError(t *testing.T) {
 	require.Empty(t, bindErr.SystemID)
 	require.False(t, bindErr.BindDecoded)
 	require.False(t, bindErr.ResponseSent)
-	require.True(t, strings.Contains(bindErr.Reason, "i/o timeout") || strings.Contains(bindErr.Reason, "timeout"),
-		"reason should preserve the parse failure context, got %q", bindErr.Reason)
+	require.True(t, strings.Contains(bindErr.Error(), "i/o timeout") || strings.Contains(bindErr.Error(), "timeout"),
+		"reason should preserve the parse failure context, got %q", bindErr.Error())
 
 	var netErr net.Error
 	require.True(t, errors.As(bindErr, &netErr), "underlying parse error should remain inspectable")
@@ -351,7 +349,7 @@ func TestServerBindParseFailureReportsStructuredError(t *testing.T) {
 
 func TestServerBindSuccess(t *testing.T) {
 	srv, addr := startTestServer(t, ServerSettings{})
-	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 	_, resp := bind(t, addr, "sys", "pw", pdu.Transceiver)
 	require.Equal(t, data.ESME_ROK, resp.CommandStatus)
@@ -371,7 +369,7 @@ func TestServerBindSuccess(t *testing.T) {
 func TestServerMaxSessions(t *testing.T) {
 	t.Run("enforcedAtLimit", func(t *testing.T) {
 		srv, addr := startTestServer(t, ServerSettings{})
-		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, MaxSessions: 2, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, MaxSessions: 2, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 		for i := range 2 {
 			_, resp := bind(t, addr, "sys", "pw", pdu.Transceiver)
@@ -388,7 +386,7 @@ func TestServerMaxSessions(t *testing.T) {
 
 	t.Run("zeroMeansUnlimited", func(t *testing.T) {
 		srv, addr := startTestServer(t, ServerSettings{})
-		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 		for i := range 5 {
 			_, resp := bind(t, addr, "sys", "pw", pdu.Transceiver)
@@ -403,7 +401,7 @@ func TestServerMaxSessions(t *testing.T) {
 // otherwise a system ID slowly loses its capacity to bind.
 func TestServerSessionAccountingReleasedOnDisconnect(t *testing.T) {
 	srv, addr := startTestServer(t, ServerSettings{})
-	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, MaxSessions: 2, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, MaxSessions: 2, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 	conn, resp := bind(t, addr, "sys", "pw", pdu.Transceiver)
 	require.Equal(t, data.ESME_ROK, resp.CommandStatus)
@@ -418,7 +416,7 @@ func TestServerSessionAccountingReleasedOnDisconnect(t *testing.T) {
 
 func TestServerStopSystemID(t *testing.T) {
 	srv, addr := startTestServer(t, ServerSettings{})
-	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 	_, resp := bind(t, addr, "sys", "pw", pdu.Transceiver)
 	require.Equal(t, data.ESME_ROK, resp.CommandStatus)
@@ -461,7 +459,7 @@ func TestServerStopLifecycle(t *testing.T) {
 
 	t.Run("stopRejectsNewConnections", func(t *testing.T) {
 		srv, addr := startTestServer(t, ServerSettings{})
-		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 		srv.Stop()
 
@@ -529,7 +527,7 @@ func TestServerOnAllPDU(t *testing.T) {
 	)
 
 	srv, addr := startTestServer(t, ServerSettings{})
-	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second, OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) {
+	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second, OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) {
 		mu.Lock()
 		received = append(received, p)
 		mu.Unlock()
@@ -568,7 +566,7 @@ func TestServerConcurrentBinds(t *testing.T) {
 	)
 
 	srv, addr := startTestServer(t, ServerSettings{})
-	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, MaxSessions: limit, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, MaxSessions: limit, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 	var (
 		wg        sync.WaitGroup
@@ -596,7 +594,7 @@ func TestServerConcurrentBinds(t *testing.T) {
 
 			req := pdu.NewBindRequest(pdu.Transceiver)
 			req.SystemID = "sys"
-			req.Password = "pw"
+			req.Password = NewSecret("pw")
 
 			buf := pdu.NewBuffer(nil)
 			req.Marshal(buf)
@@ -636,7 +634,7 @@ func TestServerSystemIDs(t *testing.T) {
 
 		srv, addr := startTestServer(t, ServerSettings{})
 		for _, systemID := range systemIDs {
-			require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: systemID, Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+			require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: systemID, Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 		}
 		return srv, addr
 	}
@@ -700,7 +698,7 @@ func TestServerSystemIDs(t *testing.T) {
 func TestServerSubmitToSystemID(t *testing.T) {
 	t.Run("deliversToBoundSession", func(t *testing.T) {
 		srv, addr := startTestServer(t, ServerSettings{})
-		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 		conn, resp := bind(t, addr, "sys", "pw", pdu.Transceiver)
 		require.Equal(t, data.ESME_ROK, resp.CommandStatus)
@@ -724,7 +722,7 @@ func TestServerSubmitToSystemID(t *testing.T) {
 
 	t.Run("registeredButNeverBound", func(t *testing.T) {
 		srv, _ := startTestServer(t, ServerSettings{})
-		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 		require.ErrorIs(t, srv.SubmitToSystemID(context.Background(), "sys", pdu.NewDeliverSM()),
 			ErrNoLiveSession)
@@ -732,7 +730,7 @@ func TestServerSubmitToSystemID(t *testing.T) {
 
 	t.Run("allSessionsClosed", func(t *testing.T) {
 		srv, addr := startTestServer(t, ServerSettings{})
-		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 		_, resp := bind(t, addr, "sys", "pw", pdu.Transceiver)
 		require.Equal(t, data.ESME_ROK, resp.CommandStatus)
@@ -749,7 +747,7 @@ func TestServerSubmitToSystemID(t *testing.T) {
 		// addSession runs before startIO stores the transceivable, so a session
 		// can be in the map with no write path. That is not submittable.
 		srv := NewServer(ServerSettings{Address: "127.0.0.1:0"})
-		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, MaxSessions: 2, ReadTimeout: 0, WriteTimeout: 0, EnquireLink: 0}))
+		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, MaxSessions: 2, ReadTimeout: 0, WriteTimeout: 0, EnquireLink: 0}))
 
 		client, peer := net.Pipe()
 		defer func() { _ = peer.Close() }()
@@ -767,7 +765,7 @@ func TestServerSubmitToSystemID(t *testing.T) {
 
 	t.Run("skipsClosedSessionForLiveOne", func(t *testing.T) {
 		srv, addr := startTestServer(t, ServerSettings{})
-		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
+		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), BindingTypes: []pdu.BindingType{pdu.Transceiver}, ReadTimeout: 3 * time.Second, WriteTimeout: time.Second, EnquireLink: time.Second}))
 
 		// Two sessions, one of which is then closed. Selection must land on the
 		// survivor regardless of map iteration order.
@@ -800,7 +798,7 @@ func TestServerSubmitToSystemID(t *testing.T) {
 
 	t.Run("concurrentSubmitsDoNotStallSessionChurn", func(t *testing.T) {
 		srv, l := pipeServer(t, ServerSettings{}, 0)
-		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw"}))
+		require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}))
 		conn := pipeDial(t, l)
 		bindPipe(t, conn, pdu.Transceiver, 0x34)
 		require.NoError(t, conn.SetDeadline(time.Time{}))
@@ -843,7 +841,7 @@ func TestServerOutgoingEncodeErrorKeepsBind(t *testing.T) {
 		t.Run(fmt.Sprintf("alreadyQueued=%t", queued), func(t *testing.T) {
 			errs := make(chan error, 4)
 			srv, addr := startTestServer(t, ServerSettings{OnError: func(err error) { errs <- err }})
-			require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw"}))
+			require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}))
 			conn, resp := bind(t, addr, "sys", "pw", pdu.Transceiver)
 			require.Equal(t, data.ESME_ROK, resp.CommandStatus)
 			waitForSessions(t, srv, "sys", 1)
@@ -915,7 +913,7 @@ func testServerHandlerEncodeError(t *testing.T, closeBind bool) {
 		t.Run(fmt.Sprintf("version=%x/query=%t", tc.version, tc.query), func(t *testing.T) {
 			errs := make(chan error, 4)
 			srv, addr := startTestServer(t, ServerSettings{OnError: func(err error) { errs <- err }})
-			require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw",
+			require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"),
 				OnPDU: func(_ ServerSessionInfo, request pdu.PDU) (pdu.PDU, bool) {
 					response := request.GetResponse()
 					switch r := response.(type) {
@@ -935,7 +933,7 @@ func testServerHandlerEncodeError(t *testing.T, closeBind bool) {
 			t.Cleanup(func() { _ = conn.Close() })
 			require.NoError(t, conn.SetDeadline(time.Now().Add(testBindWait)))
 			bindRequest := pdu.NewBindRequest(pdu.Transceiver)
-			bindRequest.SystemID, bindRequest.Password, bindRequest.InterfaceVersion = "sys", "pw", tc.version
+			bindRequest.SystemID, bindRequest.Password, bindRequest.InterfaceVersion = "sys", NewSecret("pw"), tc.version
 			writeWire(t, conn, bindRequest)
 			bindResponse, err := pdu.Parse(conn)
 			require.NoError(t, err)
@@ -1022,7 +1020,7 @@ func TestServerSystemIDLength(t *testing.T) {
 func TestServerTLSListener(t *testing.T) {
 	serverConfig, clientConfig := testTLSConfigs(t)
 	srv, addr := startTestServer(t, ServerSettings{TLSConfig: serverConfig})
-	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw"}))
+	require.NoError(t, srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}))
 	raw, err := net.DialTimeout("tcp", addr, testBindWait)
 	require.NoError(t, err)
 	defer func() { _ = raw.Close() }()

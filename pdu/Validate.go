@@ -3,11 +3,13 @@ package pdu
 import (
 	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 
 	"github.com/gomaja/go-smpp/data"
 )
 
-// ValidationError identifies a field exceeding its SMPP v3.4 maximum.
+// ValidationError identifies a field that violates the selected profile.
 // Status suggests the command_status from SMPP v3.4 §5.1.3.
 type ValidationError struct {
 	Field  string
@@ -15,7 +17,7 @@ type ValidationError struct {
 	Err    error
 }
 
-// Error describes the field and the violated maximum.
+// Error describes the field and the violation.
 func (e *ValidationError) Error() string {
 	return fmt.Sprintf("%s (status 0x%08x): %v", e.Field, uint32(e.Status), e.Err)
 }
@@ -23,12 +25,34 @@ func (e *ValidationError) Error() string {
 // Unwrap returns the validation cause.
 func (e *ValidationError) Unwrap() error { return e.Err }
 
-// Validate reports all mandatory-field maximum violations under SMPP v3.4.
-// The returned error joins ValidationErrors. Marshal and transports enforce
-// wire representability; call Validate explicitly to enforce specification maxima.
-// Validation examines supplied body fields even when a response omits its body.
-func Validate(p PDU) error {
-	var v maximumValidator
+func nilPDU(p PDU) bool {
+	if p == nil {
+		return true
+	}
+	v := reflect.ValueOf(p)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	}
+	return false
+}
+
+// Validate applies the SMPP v3.4 semantic checks.
+func Validate(p PDU) error { return ValidateWith(p, ValidationProfileV34) }
+
+// ValidateMaxima checks only mandatory field maxima, including supplied
+// response fields even when the response body would be omitted.
+func ValidateMaxima(p PDU) error { return ValidateWith(p, ValidationProfileMaxima) }
+
+// ValidateWith joins all violations. No profile runs during Parse or Marshal.
+func ValidateWith(p PDU, profile ValidationProfile) error {
+	if nilPDU(p) {
+		return ErrInvalidPDU
+	}
+	if profile > ValidationProfileV5Compat {
+		return fmt.Errorf("unknown validation profile %d", profile)
+	}
+	v := validator{profile: profile}
 	// SMPP v3.4 §3.1.1 and Tables 4-1–4-30: C-Octet maxima include NUL.
 	switch c := p.(type) {
 	case *BindRequest:
@@ -47,7 +71,13 @@ func Validate(p PDU) error {
 	case *DeliverSM:
 		v.service(c.ServiceType)
 		v.addresses(c.SourceAddr, c.DestAddr, 21)
-		v.times(c.ScheduleDeliveryTime, c.ValidityPeriod, 1)
+		// SMPP v3.4 Table 4-18 requires NULL. SMPP v5 Table 4-22 and
+		// §§4.7.23.1–2 allow forwarding times between message centres.
+		maximum := 1
+		if profile == ValidationProfileV5Compat {
+			maximum = 17
+		}
+		v.times(c.ScheduleDeliveryTime, c.ValidityPeriod, maximum)
 		v.message(c.Message)
 	case *DataSM:
 		v.service(c.ServiceType)
@@ -60,10 +90,14 @@ func Validate(p PDU) error {
 		v.address("source_addr", c.SourceAddr, 21, data.ESME_RINVSRCADR)
 		v.times(c.ScheduleDeliveryTime, c.ValidityPeriod, 17)
 		v.message(c.Message)
+		// SMPP v3.4 §5.2.24, number_of_dests.
+		if profile != ValidationProfileMaxima && len(c.DestAddrs.l) == 0 {
+			v.reject("number_of_dests", data.ESME_RINVNUMDESTS, errors.New("at least one destination required"))
+		}
 		v.length("number_of_dests", len(c.DestAddrs.l), 254, data.ESME_RINVNUMDESTS)
 		for i, d := range c.DestAddrs.l {
 			if d.IsDistributionList() {
-				v.length(fmt.Sprintf("dest_addr[%d].dl_name", i), len(d.dl.name)+1, 21, data.ESME_RINVDLNAME)
+				v.cstring(fmt.Sprintf("dest_addr[%d].dl_name", i), d.dl.name, 21, data.ESME_RINVDLNAME)
 			} else {
 				v.address(fmt.Sprintf("dest_addr[%d].destination_addr", i), d.address, 21, data.ESME_RINVDSTADR)
 			}
@@ -96,24 +130,39 @@ func Validate(p PDU) error {
 		v.times(c.ScheduleDeliveryTime, c.ValidityPeriod, 17)
 		v.message(c.Message)
 	}
+	if profile != ValidationProfileMaxima {
+		v.optional(p)
+	}
 	return errors.Join(v.errors...)
 }
 
-type maximumValidator struct{ errors []error }
+type validator struct {
+	errors          []error
+	profile         ValidationProfile
+	hasShortMessage bool
+}
 
-func (v *maximumValidator) length(field string, length, maximum int, status data.CommandStatusType) {
+func (v *validator) reject(field string, status data.CommandStatusType, err error) {
+	v.errors = append(v.errors, &ValidationError{Field: field, Status: status, Err: err})
+}
+func (v *validator) cstring(field, text string, maximum int, status data.CommandStatusType) {
+	v.length(field, len(text)+1, maximum, status)
+	if v.profile != ValidationProfileMaxima && strings.IndexByte(text, 0) >= 0 {
+		v.reject(field, status, errEmbeddedTerminator)
+	}
+}
+
+func (v *validator) length(field string, length, maximum int, status data.CommandStatusType) {
 	if length > maximum {
 		v.errors = append(v.errors, &ValidationError{Field: field, Status: status, Err: fmt.Errorf("length %d exceeds maximum %d", length, maximum)})
 	}
 }
-func (v *maximumValidator) text(field, text string, maximum int) {
+func (v *validator) text(field, text string, maximum int) {
 	// SMPP v3.4 §5.1.3, Table 5-2: suggest the field-specific error code.
 	status := data.ESME_RINVPARLEN
 	switch field {
 	case "system_id":
 		status = data.ESME_RINVSYSID
-	case "password":
-		status = data.ESME_RINVPASWD
 	case "service_type":
 		status = data.ESME_RINVSERTYP
 	case "schedule_delivery_time":
@@ -123,25 +172,51 @@ func (v *maximumValidator) text(field, text string, maximum int) {
 	case "message_id":
 		status = data.ESME_RINVMSGID
 	}
-	v.length(field, len(text)+1, maximum, status)
+	v.cstring(field, text, maximum, status)
+	if v.profile != ValidationProfileMaxima && len(text) < maximum {
+		switch field {
+		case "schedule_delivery_time", "validity_period", "final_date":
+			// SMPP v3.4 §7.1.1 and Table 4-23. final_date records a past event.
+			parsed, err := ParseTime(text)
+			if err != nil || field == "final_date" && parsed.Kind == TimeRelative {
+				v.reject(field, status, ErrInvalidTime)
+			}
+		}
+	}
 }
-func (v *maximumValidator) credentials(id, password string) {
+func (v *validator) credentials(id string, password Secret) {
 	v.text("system_id", id, 16)
-	v.text("password", password, 9)
+	// Avoid recording even the actual credential length in diagnostics.
+	if password.Len() >= data.SM_PASS_LEN {
+		v.reject("password", data.ESME_RINVPASWD, errors.New("password exceeds maximum length"))
+	}
+	if v.profile != ValidationProfileMaxima && strings.IndexByte(password.Value(), 0) >= 0 {
+		v.reject("password", data.ESME_RINVPASWD, errEmbeddedTerminator)
+	}
 }
-func (v *maximumValidator) service(text string)                { v.text("service_type", text, 6) }
-func (v *maximumValidator) messageID(text string, maximum int) { v.text("message_id", text, maximum) }
-func (v *maximumValidator) address(field string, a Address, maximum int, status data.CommandStatusType) {
-	v.length(field, len(a.address)+1, maximum, status)
+func (v *validator) service(text string)                { v.text("service_type", text, 6) }
+func (v *validator) messageID(text string, maximum int) { v.text("message_id", text, maximum) }
+func (v *validator) address(field string, a Address, maximum int, status data.CommandStatusType) {
+	v.cstring(field, a.address, maximum, status)
 }
-func (v *maximumValidator) addresses(src, dst Address, maximum int) {
+func (v *validator) addresses(src, dst Address, maximum int) {
 	v.address("source_addr", src, maximum, data.ESME_RINVSRCADR)
 	v.address("destination_addr", dst, maximum, data.ESME_RINVDSTADR)
 }
-func (v *maximumValidator) times(schedule, validity string, maximum int) {
+func (v *validator) times(schedule, validity string, maximum int) {
 	v.text("schedule_delivery_time", schedule, maximum)
 	v.text("validity_period", validity, maximum)
 }
-func (v *maximumValidator) message(m ShortMessage) {
-	v.length("short_message", m.headerLength()+len(m.messageData), 254, data.ESME_RINVMSGLEN)
+func (v *validator) message(m ShortMessage) {
+	header := m.headerLength()
+	if header < 0 {
+		v.reject("short_message", data.ESME_RINVMSGLEN, ErrUDHTooLong)
+		return
+	}
+	if v.profile != ValidationProfileMaxima && len(m.ignoredUDH) > 1 {
+		v.reject("short_message", data.ESME_RINVMSGLEN, errors.New("malformed user data header"))
+	}
+	length := header + len(m.messageData)
+	v.hasShortMessage = length > 0
+	v.length("short_message", length, data.SM_MSG_LEN, data.ESME_RINVMSGLEN)
 }

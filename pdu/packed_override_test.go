@@ -11,9 +11,6 @@ import (
 	"github.com/gomaja/go-sms/encoding/gsm7"
 )
 
-// This alphabet deliberately exposes no Splitter or GSM7Options method.
-type unpackedAlphabet struct{ data.EncDec }
-
 func TestPackedDefaultOverrideRoundTrip(t *testing.T) {
 	initial := data.GSM7BIT
 	configured := func(opts data.GSM7Options) data.Encoding {
@@ -36,7 +33,7 @@ func TestPackedDefaultOverrideRoundTrip(t *testing.T) {
 		{"configured", configured(data.GSM7Options{Packed: true}), initial, "A£€@", 0, 0, true},
 		{"locking", configured(data.GSM7Options{Packed: true, LockingShift: 1}), configured(data.GSM7Options{LockingShift: 1}), "Ğ€@", 1, 0, true},
 		{"single", configured(data.GSM7Options{Packed: true, SingleShift: 2}), configured(data.GSM7Options{SingleShift: 2}), "Á€@", 0, 2, true},
-		{"custom", data.NewCustomEncoding(0, unpackedAlphabet{data.ASCII}), data.ASCII, "A`@", 0, 0, false},
+		{"custom", data.NewCustomEncoding(0, data.ASCII), data.ASCII, "A`@", 0, 0, false},
 		{"wrapped_packed", data.NewCustomEncoding(0, data.NewCustomEncoding(0, data.GSM7BITPACKED)), initial, "A£€@", 0, 0, true},
 		{"wrapped_tables", data.NewCustomEncoding(0, configured(data.GSM7Options{Packed: true, LockingShift: 1, SingleShift: 2})), configured(data.GSM7Options{LockingShift: 1, SingleShift: 2}), "ĞÁ€@", 1, 2, true},
 		{"unpacked_locking", configured(data.GSM7Options{LockingShift: 1}), configured(data.GSM7Options{LockingShift: 1}), "Ğ€@", 1, 0, false},
@@ -45,9 +42,7 @@ func TestPackedDefaultOverrideRoundTrip(t *testing.T) {
 		{"unpacked_wrapped", data.NewCustomEncoding(0, configured(data.GSM7Options{LockingShift: 1, SingleShift: 2})), configured(data.GSM7Options{LockingShift: 1, SingleShift: 2}), "ĞÁ€@", 1, 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			saved := data.GSM7BIT
-			t.Cleanup(func() { data.GSM7BIT = saved })
-			data.GSM7BIT = tc.codec
+			profile := data.CodecProfile{DefaultAlphabet: tc.codec}
 			for _, sender := range []struct {
 				name              string
 				codec             data.Encoding
@@ -56,8 +51,8 @@ func TestPackedDefaultOverrideRoundTrip(t *testing.T) {
 				locking, single   int
 				packed, automatic bool
 			}{
-				{"legacy", data.GSM7BITPACKED, tc.alphabet, tc.unit, tc.locking, tc.single, true, tc.packed},
-				{"wrapped_legacy", data.NewCustomEncoding(0, data.GSM7BITPACKED), tc.alphabet, tc.unit, tc.locking, tc.single, true, tc.packed},
+				{"profile", profile.FromDataCoding(0), tc.alphabet, tc.unit, tc.locking, tc.single, tc.packed, true},
+				{"wrapped", data.NewCustomEncoding(0, tc.codec), tc.alphabet, tc.unit, tc.locking, tc.single, tc.packed, true},
 				{"explicit_plain", configured(data.GSM7Options{Packed: true}), initial, "Aè€@", 0, 0, true, false},
 				{"explicit_nli", configured(data.GSM7Options{Packed: true, LockingShift: 1, SingleShift: 2}), configured(data.GSM7Options{LockingShift: 1, SingleShift: 2}), "ĞÁ€@", 1, 2, true, tc.packed},
 				{"unpacked_nli", configured(data.GSM7Options{LockingShift: 1, SingleShift: 2}), configured(data.GSM7Options{LockingShift: 1, SingleShift: 2}), "ĞÁ€@", 1, 2, false, !tc.packed && tc.name != "custom"},
@@ -131,7 +126,7 @@ func TestPackedDefaultOverrideRoundTrip(t *testing.T) {
 									t.Fatalf("parsed=%q,%v; want %q", got, err, local)
 								}
 								if sender.automatic {
-									got, err = received.GetMessage()
+									got, err = received.GetMessageWithProfile(profile)
 									if err != nil || got != local {
 										t.Fatalf("GetMessage=%q,%v; want %q", got, err, local)
 									}
@@ -150,15 +145,15 @@ func TestPackedDefaultOverrideRoundTrip(t *testing.T) {
 }
 
 func TestPackedDefaultOverrideObservation(t *testing.T) {
-	saved := data.GSM7BIT
-	t.Cleanup(func() { data.GSM7BIT = saved })
-	data.GSM7BIT = data.GSM7BITPACKED
+	profile := data.CodecProfile{DefaultAlphabet: data.GSM7BITPACKED}
 	for _, size := range []int{80, 320} {
 		text := strings.Repeat("A", size)
 		for _, constructor := range []func(string) ([]*pdu.ShortMessage, error){
-			pdu.NewLongMessage,
 			func(s string) ([]*pdu.ShortMessage, error) {
-				return pdu.NewLongMessageWithEncoding(s, data.FindEncoding(s))
+				return pdu.NewLongMessageWithEncoding(s, profile.FromDataCoding(0))
+			},
+			func(s string) ([]*pdu.ShortMessage, error) {
+				return pdu.NewLongMessageWithEncoding(s, profile.FindEncoding(s))
 			},
 		} {
 			parts, err := constructor(text)
@@ -172,7 +167,7 @@ func TestPackedDefaultOverrideObservation(t *testing.T) {
 				if len(part.UDH()) > 0 {
 					packet.EsmClass = data.SM_UDH_GSM
 				}
-				got, err := packedReviewReceived(t, packet).GetMessage()
+				got, err := packedReviewReceived(t, packet).GetMessageWithProfile(profile)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -183,26 +178,24 @@ func TestPackedDefaultOverrideObservation(t *testing.T) {
 			}
 		}
 	}
-	message, err := pdu.NewShortMessage("AAAAAAAA")
+	message, err := pdu.NewShortMessageWithEncoding("AAAAAAAA", profile.DefaultGSM7())
 	if err != nil {
 		t.Fatal(err)
 	}
 	packet := pdu.NewSubmitSM().(*pdu.SubmitSM)
 	packet.Message = message
-	got, err := packedReviewReceived(t, packet).GetMessage()
+	got, err := packedReviewReceived(t, packet).GetMessageWithProfile(profile)
 	if err != nil || got != "AAAAAAAA" {
 		t.Fatalf("default short round trip=%q,%v", got, err)
 	}
 }
 
 func TestPackedDefaultMissingNLIUsesDefaultTables(t *testing.T) {
-	saved := data.GSM7BIT
-	t.Cleanup(func() { data.GSM7BIT = saved })
 	codec, err := data.NewGSM7(data.GSM7Options{Packed: true, LockingShift: 1, SingleShift: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
-	data.GSM7BIT = codec
+
 	// TS 23.038 §§6.2.1.2.4–5: absent received NLI IEs select defaults.
 	// Septet 04 is è in the default table and € in Turkish locking.
 	for _, enc := range []data.Encoding{codec, data.GSM7BITPACKED} {
@@ -219,7 +212,7 @@ func TestPackedDefaultMissingNLIUsesDefaultTables(t *testing.T) {
 	}
 }
 
-func TestPackedDefaultNilEncoding(t *testing.T) {
+func TestPackedDefaultEncoding(t *testing.T) {
 	initial := data.GSM7BIT
 	codec, err := data.NewGSM7(data.GSM7Options{Packed: true, LockingShift: 1, SingleShift: 2})
 	if err != nil {
@@ -237,14 +230,16 @@ func TestPackedDefaultNilEncoding(t *testing.T) {
 		{"custom", data.NewCustomEncoding(0, data.ASCII), "A`@"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			saved := data.GSM7BIT
-			t.Cleanup(func() { data.GSM7BIT = saved })
-			data.GSM7BIT = tc.enc
+			profile := data.CodecProfile{DefaultAlphabet: tc.enc}
 			for _, repeat := range []int{16, 100} {
 				text := strings.Repeat(tc.unit, repeat)
 				for _, constructor := range []func(string) ([]*pdu.ShortMessage, error){
-					pdu.NewLongMessage,
-					func(s string) ([]*pdu.ShortMessage, error) { return pdu.NewLongMessageWithEncoding(s, nil) },
+					func(s string) ([]*pdu.ShortMessage, error) {
+						return pdu.NewLongMessageWithEncoding(s, profile.FromDataCoding(0))
+					},
+					func(s string) ([]*pdu.ShortMessage, error) {
+						return pdu.NewLongMessageWithEncoding(s, profile.DefaultGSM7())
+					},
 				} {
 					parts, err := constructor(text)
 					if err != nil {
@@ -260,7 +255,7 @@ func TestPackedDefaultNilEncoding(t *testing.T) {
 						if len(part.UDH()) > 0 {
 							packet.EsmClass = data.SM_UDH_GSM
 						}
-						got, err := packedReviewReceived(t, packet).GetMessage()
+						got, err := packedReviewReceived(t, packet).GetMessageWithProfile(profile)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -275,17 +270,15 @@ func TestPackedDefaultNilEncoding(t *testing.T) {
 	}
 }
 
-func TestPackedDefaultNilRawSplit(t *testing.T) {
-	saved := data.GSM7BIT
-	t.Cleanup(func() { data.GSM7BIT = saved })
-	data.GSM7BIT = data.GSM7BITPACKED
+func TestPackedDefaultRawSplit(t *testing.T) {
+	profile := data.CodecProfile{DefaultAlphabet: data.GSM7BITPACKED}
 	text := strings.Repeat("A", 170)
 	raw, err := data.GSM7BITPACKED.Encode(text)
 	if err != nil {
 		t.Fatal(err)
 	}
 	packet := pdu.NewSubmitSM().(*pdu.SubmitSM)
-	if err := packet.Message.SetMessageDataWithEncoding(raw, nil); err != nil {
+	if err := packet.Message.SetMessageDataWithEncoding(raw, profile.DefaultGSM7()); err != nil {
 		t.Fatal(err)
 	}
 	if !packet.ShouldSplit() {
@@ -297,7 +290,7 @@ func TestPackedDefaultNilRawSplit(t *testing.T) {
 	}
 	var joined strings.Builder
 	for _, part := range parts {
-		got, err := packedReviewReceived(t, part).GetMessage()
+		got, err := packedReviewReceived(t, part).GetMessageWithProfile(profile)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -308,7 +301,7 @@ func TestPackedDefaultNilRawSplit(t *testing.T) {
 	}
 }
 
-func TestRawNilEncodingSelectionBeforeAndAfterSplit(t *testing.T) {
+func TestRawProfileSelectionBeforeAndAfterSplit(t *testing.T) {
 	initial := data.GSM7BIT
 	configured, err := data.NewGSM7(data.GSM7Options{LockingShift: 1, SingleShift: 2})
 	if err != nil {
@@ -327,10 +320,8 @@ func TestRawNilEncodingSelectionBeforeAndAfterSplit(t *testing.T) {
 		{"wrapped", data.NewCustomEncoding(0, configured)}, {"nil", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			saved := data.GSM7BIT
-			t.Cleanup(func() { data.GSM7BIT = saved })
-			data.GSM7BIT = tc.enc
-			effective := data.DefaultGSM7()
+			profile := data.CodecProfile{DefaultAlphabet: tc.enc}
+			effective := profile.FromDataCoding(0)
 			for _, constructor := range []bool{false, true} {
 				for _, count := range []int{0, 1, 170} {
 					text := strings.Repeat("A", count)
@@ -340,15 +331,15 @@ func TestRawNilEncodingSelectionBeforeAndAfterSplit(t *testing.T) {
 					}
 					var message pdu.ShortMessage
 					if constructor {
-						message, err = pdu.NewBinaryShortMessageWithEncoding(raw, nil)
+						message, err = pdu.NewBinaryShortMessageWithEncoding(raw, effective)
 					} else {
-						err = message.SetMessageDataWithEncoding(raw, nil)
+						err = message.SetMessageDataWithEncoding(raw, effective)
 					}
 					if err != nil {
 						t.Fatal(err)
 					}
-					if message.Encoding() != nil {
-						t.Error("raw setter changed nil encoding")
+					if message.Encoding() != effective {
+						t.Error("raw setter changed profile encoding")
 					}
 					got, err := message.GetMessage()
 					if err != nil || got != text {
@@ -372,7 +363,7 @@ func TestRawNilEncodingSelectionBeforeAndAfterSplit(t *testing.T) {
 						if parts[0] != packet || packet.Message.Encoding() != effective {
 							t.Error("single part did not resolve the source encoding")
 						}
-					} else if packet.Message.Encoding() != nil {
+					} else if packet.Message.Encoding() != effective {
 						t.Error("multipart split changed the source encoding")
 					}
 					var joined strings.Builder
@@ -391,7 +382,7 @@ func TestRawNilEncodingSelectionBeforeAndAfterSplit(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						got, err := packedReviewReceived(t, part).GetMessage()
+						got, err := packedReviewReceived(t, part).GetMessageWithProfile(profile)
 						if err != nil || got != local {
 							t.Fatalf("parsed text=%q,%v; local=%q", got, err, local)
 						}
@@ -407,9 +398,6 @@ func TestRawNilEncodingSelectionBeforeAndAfterSplit(t *testing.T) {
 }
 
 func TestNilGSM7DefaultConstructors(t *testing.T) {
-	saved := data.GSM7BIT
-	t.Cleanup(func() { data.GSM7BIT = saved })
-	data.GSM7BIT = nil
 	for _, count := range []int{8, 320} {
 		text := strings.Repeat("A", count)
 		for _, constructor := range []func(string) ([]*pdu.ShortMessage, error){
@@ -511,13 +499,11 @@ func checkOverrideNLI(t *testing.T, message *pdu.ShortMessage, locking, single i
 }
 
 func TestRawNilEncodingPreservesReceivedNLI(t *testing.T) {
-	saved := data.GSM7BIT
-	t.Cleanup(func() { data.GSM7BIT = saved })
 	codec, err := data.NewGSM7(data.GSM7Options{LockingShift: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	data.GSM7BIT = codec
+	profile := data.CodecProfile{DefaultAlphabet: codec}
 	message, err := pdu.NewBinaryShortMessageWithEncoding([]byte{4}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -532,7 +518,7 @@ func TestRawNilEncodingPreservesReceivedNLI(t *testing.T) {
 	}
 	packet := pdu.NewSubmitSM().(*pdu.SubmitSM)
 	packet.Message = message
-	got, err := packedReviewReceived(t, packet).GetMessage()
+	got, err := packedReviewReceived(t, packet).GetMessageWithProfile(profile)
 	if err != nil || got != "ê" {
 		t.Fatalf("received NLI=%q,%v; want ê", got, err)
 	}

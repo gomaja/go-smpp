@@ -49,3 +49,22 @@ func TestMessageWaitFacilitiesTagConstant(t *testing.T) {
 		t.Fatalf("ms_msg_wait_facilities tag = 0x%04x, want 0x0030", OPT_PAR_MSG_WAIT)
 	}
 }
+
+func TestCommandStatusTable(t *testing.T) {
+	// SMPP v3.4 §5.1.3 Table 5-2 includes 48 named values.
+	named := 0
+	for n := range 256 {
+		status := CommandStatusType(n)
+		if status.Desc() != status.String() {
+			named++
+		}
+	}
+	if named != 48 || ESME_RINVOPTPARSTREAM.Desc() != "Malformed optional parameter stream" || ESME_RINVPARLEN.String() != "ESME_RINVPARLEN" || SM_STATE_UNKNOWN != 7 {
+		t.Fatal("incorrect standard status mapping", named)
+	}
+	for _, n := range []CommandStatusType{9, 0x19, 0x35, 0x59, 0x80, 0x9f, 0x12c} {
+		if n.Desc() != n.String() {
+			t.Errorf("reserved status has description: %d", n)
+		}
+	}
+}

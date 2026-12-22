@@ -100,7 +100,7 @@ func TestServerUnbindClosesAfterResponseWrite(t *testing.T) {
 func TestServerUnbindDoesNotHideDeliveryTimeout(t *testing.T) {
 	errs := make(chan error, 10)
 	srv, l := pipeServer(t, ServerSettings{OnError: func(err error) { errs <- err }}, 0)
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", WriteTimeout: 100 * time.Millisecond}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), WriteTimeout: 100 * time.Millisecond}); err != nil {
 		t.Fatal(err)
 	}
 	c, peer := net.Pipe()
@@ -131,7 +131,7 @@ func TestServerUnbindDoesNotHideDeliveryTimeout(t *testing.T) {
 func TestServerDeliveryFailureReportedAfterUnbind(t *testing.T) {
 	errs := make(chan error, 10)
 	srv, l := pipeServer(t, ServerSettings{OnError: func(err error) { errs <- err }}, 0)
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", WriteTimeout: 50 * time.Millisecond}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), WriteTimeout: 50 * time.Millisecond}); err != nil {
 		t.Fatal(err)
 	}
 	c := pipeDial(t, l)
@@ -169,7 +169,7 @@ func TestServerDeliveryFailureReportedAfterUnbind(t *testing.T) {
 func TestServerWriteFailureReportedOnceTCP(t *testing.T) {
 	errs := make(chan error, 10)
 	srv, addr := startTestServer(t, ServerSettings{OnError: func(err error) { errs <- err }})
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", WriteTimeout: 50 * time.Millisecond}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), WriteTimeout: 50 * time.Millisecond}); err != nil {
 		t.Fatal(err)
 	}
 	c, resp := bind(t, addr, "sys", "pw", pdu.Transceiver)

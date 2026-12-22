@@ -1,6 +1,8 @@
 package gosmpp
 
 import (
+	"errors"
+	"log/slog"
 	"net"
 
 	"github.com/gomaja/go-smpp/data"
@@ -10,29 +12,41 @@ import (
 // ServerBindError reports safe operational metadata for a server-side bind
 // rejection. It intentionally omits the bind password.
 type ServerBindError struct {
-	LocalAddr     net.Addr
-	RemoteAddr    net.Addr
-	SystemID      string
+	LocalAddr     net.Addr `json:"-"`
+	RemoteAddr    net.Addr `json:"-"`
+	SystemID      string   `json:"-"`
 	BindingType   pdu.BindingType
 	CommandStatus data.CommandStatusType
 	BindDecoded   bool
 	ResponseSent  bool
-	Reason        string
-	Err           error
+	Err           error `json:"-"`
+	summary       string
 }
 
-// Error returns the bind rejection reason.
-func (e *ServerBindError) Error() string {
-	if e.Reason != "" {
-		return e.Reason
+// Only include fixed diagnostics from the parser. A custom transport may
+// include the input bytes in its error text.
+func bindReadSummary(err error) string {
+	if decoded, ok := errors.AsType[*pdu.DecodeError](err); ok {
+		return decoded.Error()
 	}
-	if e.Err != nil {
-		return e.Err.Error()
+	if network, ok := errors.AsType[net.Error](err); ok && network.Timeout() {
+		return "read bind request: timeout"
+	}
+	if errors.Is(err, pdu.ErrInvalidCommandLength) {
+		return "read bind request: invalid command length"
+	}
+	return "read bind request failed"
+}
+
+// Use only the server's diagnostic snapshot. Arbitrary caller-supplied
+// reasons, addresses and wrapped errors can contain credentials.
+func (e ServerBindError) Error() string {
+	if e.summary != "" {
+		return e.summary
 	}
 	return "server bind rejected"
 }
-
-// Unwrap returns the underlying network or parsing error.
-func (e *ServerBindError) Unwrap() error {
-	return e.Err
-}
+func (e ServerBindError) String() string       { return e.Error() }
+func (e ServerBindError) GoString() string     { return e.Error() }
+func (e ServerBindError) LogValue() slog.Value { return slog.StringValue(e.Error()) }
+func (e ServerBindError) Unwrap() error        { return e.Err }

@@ -28,7 +28,7 @@ func nextAuth() Auth {
 	return Auth{
 		SMSC:       smscAddr,
 		SystemID:   auths[pair][0],
-		Password:   auths[pair][1],
+		Password:   NewSecret(auths[pair][1]),
 		SystemType: "",
 	}
 }
@@ -69,7 +69,7 @@ func TestBindingSMSC_Error(t *testing.T) {
 	auth := Auth{SMSC: smscAddr, SystemID: "invalid"}
 	checker := func(t *testing.T, c Connector) {
 		conn, err := c.Connect()
-		require.ErrorContains(t, err, "Invalid System ID")
+		require.ErrorContains(t, err, "Invalid system ID")
 		_ = conn.Close()
 	}
 
@@ -120,7 +120,7 @@ func TestBindEncodeErrorOmitsPassword(t *testing.T) {
 		}
 	}()
 
-	_, err = TRXConnector(NonTLSDialer, Auth{SMSC: listener.Addr().String(), SystemID: "id", Password: password}).Connect()
+	_, err = TRXConnector(NonTLSDialer, Auth{SMSC: listener.Addr().String(), SystemID: "id", Password: NewSecret(password)}).Connect()
 	require.Error(t, err)
 	require.ErrorIs(t, err, pdu.ErrEncode)
 	var encodeErr *pdu.EncodeError

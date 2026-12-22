@@ -11,7 +11,8 @@ type AddressRange struct {
 
 // NewAddressRange create new AddressRange with default max length.
 func NewAddressRange() AddressRange {
-	return AddressRange{Ton: data.GetDefaultTon(), Npi: data.GetDefaultNpi()}
+	d := data.DefaultAddressDefaults()
+	return AddressRange{Ton: d.TON, Npi: d.NPI}
 }
 
 // NewAddressRangeWithAddr create new AddressRange.

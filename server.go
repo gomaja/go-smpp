@@ -3,8 +3,6 @@ package gosmpp
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -92,7 +90,7 @@ type SystemIDConfig struct {
 	// SystemID is the required, non-empty ESME account identifier.
 	SystemID string
 	// Password is compared against the bind password in constant time.
-	Password string
+	Password Secret
 	// BindingTypes permits these bind types; empty permits TX, RX and TRX.
 	BindingTypes []pdu.BindingType
 	// MaxSessions limits bound sessions and reserved handshakes; zero is unlimited.
@@ -104,7 +102,7 @@ type SystemIDConfig struct {
 	// EnquireLink is the server keep-alive interval; non-positive disables it.
 	EnquireLink time.Duration
 	// OnPDU handles application PDUs, optionally responding and then closing.
-	OnPDU ServerPDUHandler
+	OnPDU ServerPDUHandler `json:"-"`
 }
 
 type credentials struct {
@@ -473,7 +471,7 @@ func (srv *Server) SubmitToSystemID(ctx context.Context, systemID string, p pdu.
 	buf := pdu.NewBuffer(nil)
 	p.Marshal(buf)
 	if err := buf.Err(); err != nil {
-		return fmt.Errorf("submit to system ID %q: %w", systemID, &pdu.EncodeError{PDU: p, Err: err})
+		return fmt.Errorf("submit to system ID %q: %w", systemID, pdu.NewEncodeError(p, err))
 	}
 	if err := target.trx.Load().SubmitContext(ctx, p); err != nil {
 		return fmt.Errorf("submit to system ID %q: %w", systemID, err)
@@ -519,7 +517,7 @@ func (s *serverSession) reserveSlot(br *pdu.BindRequest) (data.CommandStatusType
 	if srv.stopped || account == nil {
 		return data.ESME_RINVSYSID, "invalid system ID"
 	}
-	if !passwordsEqual(account.config.Password, br.Password) {
+	if !account.config.Password.Equal(br.Password) {
 		return data.ESME_RINVPASWD, "invalid password"
 	}
 	allowed := len(account.config.BindingTypes) == 0
@@ -623,7 +621,7 @@ func (s *serverSession) handleBind() (bindErr error) {
 				}
 				return s.writeBindErrorResponse(pdu.NewGenericNack(), data.ESME_RINVCMDLEN, sequence, err)
 			}
-			return s.newServerBindError(err.Error(), err)
+			return s.newServerBindError(bindReadSummary(err), err)
 		}
 		// SMPP v5 §2.4 Table 2-1 permits enquiry and nack in Open
 		// (https://smpp.org/SMPP_v5.pdf). v3.4 Issue 1.2 §2.3 Table 2-1
@@ -683,14 +681,14 @@ func (s *serverSession) writeBindErrorResponse(response pdu.PDU, status data.Com
 	response.SetCommandStatus(status)
 	response.SetSequenceNumber(sequence)
 	_, writeErr := s.connection.WritePDU(headerOnlyResponse{response})
-	err := s.newServerBindError(cause.Error(), errors.Join(cause, writeErr))
+	err := s.newServerBindError(bindReadSummary(cause), errors.Join(cause, writeErr))
 	err.CommandStatus = status
 	err.ResponseSent = writeErr == nil
 	return err
 }
 
 func (s *serverSession) newServerBindError(reason string, err error) *ServerBindError {
-	return &ServerBindError{LocalAddr: s.conn.LocalAddr(), RemoteAddr: s.conn.RemoteAddr(), Reason: reason, Err: err}
+	return &ServerBindError{LocalAddr: s.conn.LocalAddr(), RemoteAddr: s.conn.RemoteAddr(), summary: reason, Err: err}
 }
 func (s *serverSession) newDecodedServerBindError(br *pdu.BindRequest, status data.CommandStatusType, reason string, err error, sent bool) *ServerBindError {
 	e := s.newServerBindError(reason, err)
@@ -874,7 +872,7 @@ func (s *serverSession) preparePDU(p pdu.PDU) (pdu.PDU, error) {
 	b := pdu.NewBuffer(nil)
 	p.Marshal(b)
 	if err := b.Err(); err != nil {
-		return nil, &pdu.EncodeError{PDU: p, Err: err}
+		return nil, pdu.NewEncodeError(p, err)
 	}
 	copyPDU, err := pdu.Parse(bytes.NewReader(b.Bytes()))
 	if err != nil {
@@ -913,18 +911,4 @@ func (r headerOnlyResponse) Marshal(b *pdu.ByteBuffer) {
 	h := r.GetHeader()
 	h.CommandLength = data.PDU_HEADER_SIZE
 	h.Marshal(b)
-}
-
-// passwordsEqual compares fixed-length digests of the two passwords, so
-// neither the result nor the time taken reveals where they first differ or
-// how long the configured password is. Comparing the raw bytes with
-// subtle.ConstantTimeCompare would return early on a length mismatch.
-//
-// The digests exist only for the duration of the comparison and are never
-// stored: SHA-256 equalizes the lengths here, it is not password storage, so
-// a deliberately slow password hash would only add per-bind CPU cost.
-func passwordsEqual(want, got string) bool {
-	w := sha256.Sum256([]byte(want))
-	g := sha256.Sum256([]byte(got))
-	return subtle.ConstantTimeCompare(w[:], g[:]) == 1
 }

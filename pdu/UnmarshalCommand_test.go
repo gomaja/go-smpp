@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/gomaja/go-smpp/data"
-	smpperrors "github.com/gomaja/go-smpp/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -65,7 +64,7 @@ func TestUnmarshalRejectsCommandIDForDifferentConcreteType(t *testing.T) {
 					require.ErrorAs(t, err, &decoded)
 					require.Equal(t, data.ESME_RINVCMDID, decoded.Status)
 					require.Equal(t, want, decoded.Header)
-					require.ErrorIs(t, err, smpperrors.ErrUnknownCommandID)
+					require.ErrorIs(t, err, ErrUnknownCommandID)
 				}
 				require.Equal(t, following, input.Bytes(), "command rejection crossed the frame boundary")
 				fresh, parseErr := Parse(bytes.NewReader(wire.Bytes()))

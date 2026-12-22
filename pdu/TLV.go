@@ -56,6 +56,7 @@ const (
 	TagDeliveryFailureReason    Tag = 0x0425
 	TagMoreMessagesToSend       Tag = 0x0426
 	TagMessageStateOption       Tag = 0x0427
+	TagCongestionState          Tag = 0x0428 // SMPP v5 §4.8.4.18
 	TagUssdServiceOp            Tag = 0x0501
 	TagDisplayTime              Tag = 0x1201
 	TagSmsSignal                Tag = 0x1203

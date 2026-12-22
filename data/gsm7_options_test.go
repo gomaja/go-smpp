@@ -274,7 +274,7 @@ func TestGSM7OptionsSplit(t *testing.T) {
 func TestGSM7OptionsDefaultCompatibility(t *testing.T) {
 	for _, packed := range []bool{false, true} {
 		codec := optionsCodec(t, data.GSM7Options{Packed: packed})
-		baseline := data.GSM7BIT
+		var baseline data.Encoding = data.GSM7BIT
 		if packed {
 			baseline = data.GSM7BITPACKED
 		}

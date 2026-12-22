@@ -38,15 +38,12 @@ func packedReviewReceived(t *testing.T, packet pdu.PDU) *pdu.ShortMessage {
 	return packedReviewMessage(t, received)
 }
 
-func TestLegacyPackedSettersUseSelectedDefaultAlphabet(t *testing.T) {
-	saved := data.GSM7BIT
-	t.Cleanup(func() { data.GSM7BIT = saved })
-	data.GSM7BIT = data.ASCII
-	legacy := data.GSM7BITPACKED
+func TestCustomSettersUseExplicitAlphabet(t *testing.T) {
+	custom := data.NewCustomEncoding(0, data.ASCII)
 	for name, codec := range map[string]data.Encoding{
-		"legacy": legacy,
-		"custom": data.NewCustomEncoding(0, legacy),
-		"nested": data.NewCustomEncoding(0, data.NewCustomEncoding(0, legacy)),
+		"direct": custom,
+		"custom": data.NewCustomEncoding(0, custom),
+		"nested": data.NewCustomEncoding(0, data.NewCustomEncoding(0, custom)),
 	} {
 		for _, long := range []bool{false, true} {
 			for _, command := range []string{"submit", "deliver"} {
@@ -104,9 +101,6 @@ func TestLegacyPackedSettersUseSelectedDefaultAlphabet(t *testing.T) {
 }
 
 func TestConfiguredPackedSettersKeepExplicitTables(t *testing.T) {
-	saved := data.GSM7BIT
-	t.Cleanup(func() { data.GSM7BIT = saved })
-	data.GSM7BIT = data.ASCII
 	for name, opts := range map[string]data.GSM7Options{
 		"default": {Packed: true}, "Turkish": {Packed: true, LockingShift: 1},
 	} {

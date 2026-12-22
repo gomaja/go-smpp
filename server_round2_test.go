@@ -51,7 +51,7 @@ func TestServerInboundBindState(t *testing.T) {
 				allowed := []bool{tc.tx, tc.rx, tc.trx}[i]
 				srv, l := pipeServer(t, ServerSettings{}, 0)
 				calls := make(chan pdu.PDU, 1)
-				if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) { calls <- p; return nil, false }}); err != nil {
+				if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) { calls <- p; return nil, false }}); err != nil {
 					t.Fatal(err)
 				}
 				c := pipeDial(t, l)
@@ -134,7 +134,7 @@ func TestServerOptionalDeliveryPrefersCompatibleSession(t *testing.T) {
 func TestServerOldPeerResponseStrippingReported(t *testing.T) {
 	errs := make(chan error, 10)
 	srv, l := pipeServer(t, ServerSettings{OnError: func(err error) { errs <- err }}, 0)
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) {
 		r := p.GetResponse()
 		r.RegisterOptionalParam(pdu.NewField(pdu.TagAdditionalStatusInfoText, []byte("detail\x00")))
 		return r, false
@@ -174,7 +174,7 @@ func assertNoWire(t *testing.T, c net.Conn) {
 
 func TestServerSubmitContextCancellation(t *testing.T) {
 	srv, l := pipeServer(t, ServerSettings{}, 0)
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw"}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}); err != nil {
 		t.Fatal(err)
 	}
 	c := pipeDial(t, l)
@@ -242,7 +242,7 @@ func TestServerCallbackStopDocumentation(t *testing.T) {
 func TestServerIntentionalShutdownDoesNotReportWriteError(t *testing.T) {
 	errs := make(chan error, 10)
 	srv, l := pipeServer(t, ServerSettings{OnError: func(err error) { errs <- err }}, 0)
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) {
 		srv.StopSystemID("sys")
 		return p.GetResponse(), false
 	}}); err != nil {
@@ -345,7 +345,7 @@ func TestServerHandlerSessionInfo(t *testing.T) {
 		t.Run(bt.String(), func(t *testing.T) {
 			srv, l := pipeServer(t, ServerSettings{}, 0)
 			info := make(chan ServerSessionInfo, 1)
-			if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", OnPDU: func(s ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) { info <- s; return p.GetResponse(), false }}); err != nil {
+			if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), OnPDU: func(s ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) { info <- s; return p.GetResponse(), false }}); err != nil {
 				t.Fatal(err)
 			}
 			c := pipeDial(t, l)
@@ -427,8 +427,8 @@ func TestServerPasswordsEqual(t *testing.T) {
 		{"", "secret", false},
 	}
 	for _, tc := range tests {
-		if got := passwordsEqual(tc.want, tc.got); got != tc.equal {
-			t.Errorf("passwordsEqual(%q, %q) = %v, want %v", tc.want, tc.got, got, tc.equal)
+		if got := NewSecret(tc.want).Equal(NewSecret(tc.got)); got != tc.equal {
+			t.Errorf("Secret.Equal(%q, %q) = %v, want %v", tc.want, tc.got, got, tc.equal)
 		}
 	}
 }

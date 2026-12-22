@@ -215,7 +215,7 @@ func serialize(request gosmpp.Request) ([]byte, error) {
 	buf := pdu.NewBuffer(nil)
 	request.Marshal(buf)
 	if err := buf.Err(); err != nil {
-		return nil, &pdu.EncodeError{PDU: request.PDU, Err: err}
+		return nil, pdu.NewEncodeError(request.PDU, err)
 	}
 	b := make([]byte, metadataSize, metadataSize+buf.Len()+4)
 	binary.BigEndian.PutUint64(b, request.Owner)

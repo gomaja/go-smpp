@@ -46,7 +46,7 @@ type Auth struct {
 	// SMSC is SMSC address.
 	SMSC       string
 	SystemID   string
-	Password   string
+	Password   Secret
 	SystemType string
 }
 

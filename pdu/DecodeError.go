@@ -26,17 +26,17 @@ var (
 type DecodeError struct {
 	Header Header
 	Status data.CommandStatusType
-	Err    error
+	Err    error `json:"-"`
 }
 
-// Error describes the command, sequence number, suggested status and cause.
-func (e *DecodeError) Error() string {
-	return fmt.Sprintf("decode command 0x%08x sequence %d (status 0x%08x): %v",
-		uint32(e.Header.CommandID), e.Header.SequenceNumber, uint32(e.Status), e.Err)
+// Error describes the command, sequence number, suggested status.
+func (e DecodeError) Error() string {
+	return fmt.Sprintf("decode command 0x%08x sequence %d (status 0x%08x)",
+		uint32(e.Header.CommandID), e.Header.SequenceNumber, uint32(e.Status))
 }
 
 // Unwrap returns the underlying decoding error.
-func (e *DecodeError) Unwrap() error {
+func (e DecodeError) Unwrap() error {
 	return e.Err
 }
 
@@ -65,15 +65,33 @@ var ErrEncode = errors.New("cannot encode PDU")
 // EncodeError identifies the outgoing PDU whose encoding failed. The connection
 // remains usable because no bytes from this PDU were written to it.
 type EncodeError struct {
-	PDU PDU
-	Err error
+	CommandID      data.CommandIDType
+	SequenceNumber int32
+	// PDU and Err are available for recovery, never for serialization.
+	PDU PDU   `json:"-"`
+	Err error `json:"-"`
 }
 
-// Error describes the failed encoding and its cause.
-func (e *EncodeError) Error() string { return fmt.Sprintf("%v (%T): %v", ErrEncode, e.PDU, e.Err) }
+// NewEncodeError snapshots the header before the caller can reuse the PDU.
+func NewEncodeError(p PDU, cause error) *EncodeError {
+	e := &EncodeError{PDU: p, Err: cause}
+	if !nilPDU(p) {
+		h := p.GetHeader()
+		e.CommandID, e.SequenceNumber = h.CommandID, h.SequenceNumber
+	}
+	return e
+}
+
+// Error never formats the PDU body or arbitrary errors supplied by codecs.
+func (e EncodeError) Error() string {
+	if errors.Is(e.Err, errEmbeddedTerminator) {
+		return fmt.Sprintf("%v (%T): %v", ErrEncode, e.PDU, errEmbeddedTerminator)
+	}
+	return fmt.Sprintf("%v (%T) command 0x%08x sequence %d", ErrEncode, e.PDU, uint32(e.CommandID), e.SequenceNumber)
+}
 
 // Unwrap returns the encoding failure.
-func (e *EncodeError) Unwrap() error { return e.Err }
+func (e EncodeError) Unwrap() error { return e.Err }
 
 // Is identifies encode failures independently of their underlying cause.
-func (e *EncodeError) Is(target error) bool { return target == ErrEncode }
+func (e EncodeError) Is(target error) bool { return target == ErrEncode }

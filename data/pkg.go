@@ -1,11 +1,7 @@
 package data
 
-import (
-	"fmt"
-	"sync/atomic"
-)
+import "errors"
 
-// nolint
 const (
 	SM_CONNID_LEN        = 16
 	SM_MSG_LEN           = 254
@@ -86,7 +82,7 @@ const (
 	SM_STATE_DELETED       = 4 // message has been deleted
 	SM_STATE_UNDELIVERABLE = 5 // undeliverable
 	SM_STATE_ACCEPTED      = 6 // message is in accepted state
-	SM_STATE_INVALID       = 7 // message is in invalid state
+	SM_STATE_UNKNOWN       = 7 // SMPP v3.4 §5.2.28
 	SM_STATE_REJECTED      = 8 // message is in rejected state
 
 	//******************
@@ -114,7 +110,7 @@ const (
 
 	// Optional Parameter Tags, Min and Max Lengths
 	// Following are the 2 byte tag and min/max lengths for
-	// supported optional parameter (declann)
+	// supported optional parameters
 
 	// SMPP v3.4 §5.3, Table 5-7; ms_msg_wait_facilities (§5.3.2.13).
 	OPT_PAR_MSG_WAIT = 0x0030
@@ -178,8 +174,6 @@ const (
 	OPT_PAR_NW_ERR_CODE     = 0x0423
 	OPT_PAR_NW_ERR_CODE_MIN = 3
 	OPT_PAR_NW_ERR_CODE_MAX = 3
-
-	// Extended int16 Message has no size limit
 
 	// Delivery Failure Reason
 	OPT_PAR_DEL_FAIL_RSN = 0x0425
@@ -259,16 +253,6 @@ const (
 	SM_OPCLASS_DATAGRAM    = 0
 	SM_OPCLASS_TRANSACTION = 3
 
-	// Originating MSC Address
-	OPT_PAR_ORIG_MSC_ADDR     = -32639 // int16(0x8081)
-	OPT_PAR_ORIG_MSC_ADDR_MIN = 1
-	OPT_PAR_ORIG_MSC_ADDR_MAX = 24
-
-	// Destination MSC Address
-	OPT_PAR_DEST_MSC_ADDR     = -32638 // int16(0x8082)
-	OPT_PAR_DEST_MSC_ADDR_MIN = 1
-	OPT_PAR_DEST_MSC_ADDR_MAX = 24
-
 	// Unused Tag
 	OPT_PAR_UNUSED = 0xffff
 
@@ -323,18 +307,10 @@ const (
 	UDH_CONCAT_MSG_8_BIT_REF  = byte(0x00)
 	UDH_CONCAT_MSG_16_BIT_REF = byte(0x08)
 
-	/**
-	 * @deprecated As of version 1.3 of the library there are defined
-	 * new encoding constants for base set of encoding supported by Java Runtime.
-	 * The <code>CHAR_ENC</code> is replaced by <code>ENC_ASCII</code>
-	 * and redefined in this respect.
-	 */
-
 	DFLT_MSGID         string = ""
 	DFLT_MSG           string = ""
 	DFLT_SRVTYPE       string = ""
 	DFLT_SYSID         string = ""
-	DFLT_PASS          string = ""
 	DFLT_SYSTYPE       string = ""
 	DFLT_ADDR_RANGE    string = ""
 	DFLT_DATE          string = ""
@@ -350,7 +326,7 @@ const (
 	DFLT_DATA_CODING          = byte(0)
 	DFLT_PROTOCOLID           = byte(0)
 	DFLT_PRIORITY_FLAG        = byte(0)
-	DFTL_REPLACE_IFP          = byte(0)
+	DFLT_REPLACE_IFP          = byte(0)
 	DFLT_DL_NAME       string = ""
 	DFLT_GSM_TON              = GSM_TON_UNKNOWN
 	DFLT_GSM_NPI              = GSM_NPI_UNKNOWN
@@ -359,56 +335,20 @@ const (
 
 	PDU_HEADER_SIZE = 16 // 4 integers
 	TLV_HEADER_SIZE = 4  // 2 int16s: tag & length
-
-	// all times in milliseconds
-	RECEIVER_TIMEOUT           int64 = 60000
-	CONNECTION_RECEIVE_TIMEOUT int64 = 10000
-	UNBIND_RECEIVE_TIMEOUT     int64 = 5000
-	CONNECTION_SEND_TIMEOUT    int64 = 20000
-	COMMS_TIMEOUT              int64 = 60000
-	QUEUE_TIMEOUT              int64 = 10000
-	ACCEPT_TIMEOUT             int64 = 60000
-
-	RECEIVE_BLOCKING int64 = -1
-
-	MAX_VALUE_PORT     = 65535
-	MIN_VALUE_PORT     = 100
-	MIN_LENGTH_ADDRESS = 7
 )
 
 var (
 	// ErrNotImplSplitterInterface indicates that encoding does not support Splitter interface
-	ErrNotImplSplitterInterface = fmt.Errorf("Encoding not implementing Splitter interface")
+	ErrNotImplSplitterInterface = errors.New("encoding does not implement Splitter")
 	// ErrNotImplDecode indicates that encoding does not support Decode method
-	ErrNotImplDecode = fmt.Errorf("Decode is not implemented in this Encoding")
+	ErrNotImplDecode = errors.New("decoding is not implemented")
 	// ErrNotImplEncode indicates that encoding does not support Encode method
-	ErrNotImplEncode = fmt.Errorf("Encode is not implemented in this Encoding")
+	ErrNotImplEncode = errors.New("encoding is not implemented")
 )
 
-var defaultTon atomic.Value
-var defaultNpi atomic.Value
+// AddressDefaults holds the TON and NPI for one addressing policy.
+type AddressDefaults struct{ TON, NPI byte }
 
-func init() {
-	defaultTon.Store(DFLT_GSM_TON)
-	defaultNpi.Store(DFLT_GSM_NPI)
-}
-
-// SetDefaultTon set default ton.
-func SetDefaultTon(dfltTon byte) {
-	defaultTon.Store(dfltTon)
-}
-
-// GetDefaultTon get default ton.
-func GetDefaultTon() byte {
-	return defaultTon.Load().(byte)
-}
-
-// SetDefaultNpi set default npi.
-func SetDefaultNpi(dfltNpi byte) {
-	defaultNpi.Store(dfltNpi)
-}
-
-// GetDefaultNpi get default npi.
-func GetDefaultNpi() byte {
-	return defaultNpi.Load().(byte)
+func DefaultAddressDefaults() AddressDefaults {
+	return AddressDefaults{TON: DFLT_GSM_TON, NPI: DFLT_GSM_NPI}
 }

@@ -3,7 +3,7 @@ package pdu
 import (
 	"bytes"
 	"encoding/binary"
-	stderrors "errors"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/gomaja/go-smpp/data"
-	"github.com/gomaja/go-smpp/errors"
 
 	"github.com/stretchr/testify/require"
 )
@@ -61,7 +60,7 @@ func TestParseDecodeErrors(t *testing.T) {
 		{"tlv_header", data.DATA_SM, append(append([]byte(nil), dataBody...), 4, 0x24, 0), data.ESME_RINVOPTPARSTREAM, ErrBufferNotEnoughByteToRead},
 		{"tlv_value", data.DATA_SM, append(append([]byte(nil), dataBody...), 4, 0x24, 0, 3, 1), data.ESME_RINVOPTPARSTREAM, ErrBufferNotEnoughByteToRead},
 		{"mandatory_parameter", data.SUBMIT_SM, []byte{'A'}, data.ESME_RINVCMDLEN, io.EOF},
-		{"unknown_command", data.CommandIDType(0x7777), []byte{1, 2, 3}, data.ESME_RINVCMDID, errors.ErrUnknownCommandID},
+		{"unknown_command", data.CommandIDType(0x7777), []byte{1, 2, 3}, data.ESME_RINVCMDID, ErrUnknownCommandID},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -78,12 +77,12 @@ func TestParseDecodeErrors(t *testing.T) {
 			require.Equal(t, ParseHeader(rawHeader), decoded.Header)
 			require.Equal(t, tc.status, decoded.Status)
 			require.NotNil(t, decoded.Unwrap())
-			require.Contains(t, decoded.Error(), decoded.Err.Error())
+			require.Contains(t, decoded.Error(), fmt.Sprintf("status 0x%08x", uint32(tc.status)))
 			if tc.cause != nil {
 				require.ErrorIs(t, err, tc.cause)
 			}
-			require.False(t, stderrors.Is(err, ErrInvalidCommandLength))
-			require.False(t, stderrors.Is(err, ErrIncompletePDU))
+			require.False(t, errors.Is(err, ErrInvalidCommandLength))
+			require.False(t, errors.Is(err, ErrIncompletePDU))
 			next, err := Parse(r)
 			require.NoError(t, err)
 			require.Equal(t, data.ENQUIRE_LINK, next.GetHeader().CommandID)
@@ -103,8 +102,8 @@ func TestParseFramingErrors(t *testing.T) {
 		{"short_header", []byte{0}, ErrIncompletePDU, io.ErrUnexpectedEOF},
 		{"short_body", decodeTestFrame(data.SUBMIT_SM, []byte{0})[:16], ErrIncompletePDU, io.EOF},
 		{"partial_body", decodeTestFrame(data.SUBMIT_SM, []byte{0, 1})[:17], ErrIncompletePDU, io.ErrUnexpectedEOF},
-		{"small_length", fromHex("0000000f000000040000000000000001"), ErrInvalidCommandLength, errors.ErrInvalidPDU},
-		{"large_length", fromHex("7fffffff000000040000000000000001"), ErrInvalidCommandLength, errors.ErrInvalidPDU},
+		{"small_length", fromHex("0000000f000000040000000000000001"), ErrInvalidCommandLength, ErrInvalidPDU},
+		{"large_length", fromHex("7fffffff000000040000000000000001"), ErrInvalidCommandLength, ErrInvalidPDU},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := Parse(bytes.NewReader(tc.wire))
@@ -112,7 +111,7 @@ func TestParseFramingErrors(t *testing.T) {
 			require.ErrorIs(t, err, tc.want)
 			require.ErrorIs(t, err, tc.cause)
 			var decoded *DecodeError
-			require.False(t, stderrors.As(err, &decoded), "framing failures have no complete PDU")
+			require.False(t, errors.As(err, &decoded), "framing failures have no complete PDU")
 		})
 	}
 }
@@ -319,11 +318,11 @@ func TestParsePDU(t *testing.T) {
 	t.Run("invalidCmdLength", func(t *testing.T) {
 		buf := NewBuffer(fromHex("0000000f800000060000000000000001"))
 		_, err := Parse(buf)
-		require.ErrorIs(t, err, errors.ErrInvalidPDU)
+		require.ErrorIs(t, err, ErrInvalidPDU)
 
 		buf = NewBuffer(fromHex("3800000f800000060000000000000001"))
 		_, err = Parse(buf)
-		require.ErrorIs(t, err, errors.ErrInvalidPDU)
+		require.ErrorIs(t, err, ErrInvalidPDU)
 	})
 
 	t.Run("invalidBody", func(t *testing.T) {
@@ -565,7 +564,12 @@ func TestCStringFieldLimits(t *testing.T) {
 				for _, name := range strings.Split(tc.field, ".") {
 					field = field.FieldByName(name)
 				}
-				field.SetString(strings.Repeat("A", n))
+				value := strings.Repeat("A", n)
+				if tc.field == "Password" {
+					field.Set(reflect.ValueOf(NewSecret(value)))
+				} else {
+					field.SetString(value)
+				}
 				encoded := NewBuffer(nil)
 				p.Marshal(encoded)
 				wireBody := append([]byte(nil), body[:tc.offset]...)
@@ -579,12 +583,12 @@ func TestCStringFieldLimits(t *testing.T) {
 				for _, name := range strings.Split(tc.field, ".") {
 					gotField = gotField.FieldByName(name)
 				}
-				require.Equal(t, strings.Repeat("A", n), gotField.String())
+				require.Equal(t, field.Interface(), gotField.Interface())
 				maximum := tc.limit
 				if tc.cmd == data.DELIVER_SM && (tc.field == "ScheduleDeliveryTime" || tc.field == "ValidityPeriod") || tc.cmd == data.DELIVER_SM_RESP {
 					maximum = 1
 				}
-				validation := Validate(got)
+				validation := ValidateMaxima(got)
 				require.Equal(t, n >= maximum, validation != nil)
 				if validation != nil {
 					var violation *ValidationError

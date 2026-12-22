@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/gomaja/go-smpp/data"
-	smpperrors "github.com/gomaja/go-smpp/errors"
 	"github.com/gomaja/go-sms/encoding/gsm7"
 	"github.com/gomaja/go-sms/encoding/tpdu"
 	smsucs2 "github.com/gomaja/go-sms/encoding/ucs2"
@@ -245,7 +244,7 @@ func TestRawNLISegmentationValidation(t *testing.T) {
 	}
 	c = newMessage(bytes.Repeat([]byte{0x41}, 160))
 	c.udHeader = append(c.udHeader, InfoElement{ID: 0x80, Data: make([]byte, 132)})
-	if _, err := c.Split(); err != smpperrors.ErrUDHTooLong {
+	if _, err := c.Split(); err != ErrUDHTooLong {
 		t.Fatalf("overlong complete header: %v", err)
 	}
 }

@@ -83,7 +83,7 @@ func TestNationalLanguageRawDoubleEscapeStaysTogether(t *testing.T) {
 	for _, packed := range []bool{false, true} {
 		header := UDH{{ID: 0x25, Data: []byte{1}}}
 		payload := septets
-		codec := data.GSM7BIT
+		var codec data.Encoding = data.GSM7BIT
 		if packed {
 			payload = nliExpectedPacked(t, septets, packedFillBits(header.EncodedLen()))
 			codec = data.GSM7BITPACKED

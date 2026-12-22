@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/gomaja/go-smpp/data"
-	"github.com/gomaja/go-smpp/errors"
 	"github.com/gomaja/go-sms/encoding/gsm7"
 	"github.com/gomaja/go-sms/encoding/tpdu"
 )
@@ -135,7 +134,7 @@ func (c *ShortMessage) validatePayload(payload []byte) error {
 		return err
 	}
 	if len(header)+len(payload) > data.SM_MSG_LEN {
-		return errors.ErrShortMessageLengthTooLarge
+		return ErrShortMessageLengthTooLarge
 	}
 	return nil
 }
@@ -209,7 +208,7 @@ func encodedMessageLength(payload []byte, udh UDH) ([]byte, error) {
 		return nil, err
 	}
 	if len(header)+len(payload) > data.SM_MSG_LEN {
-		return nil, errors.ErrShortMessageLengthTooLarge
+		return nil, ErrShortMessageLengthTooLarge
 	}
 	return header, nil
 }
@@ -217,6 +216,16 @@ func encodedMessageLength(payload []byte, udh UDH) ([]byte, error) {
 // GetMessageData returns underlying binary message.
 func (c *ShortMessage) GetMessageData() (d []byte, err error) {
 	return c.messageData, nil
+}
+
+// GetMessageWithProfile interprets the wire data_coding for one SMSC,
+// without changing the message or its on-wire alphabet identifier.
+func (c *ShortMessage) GetMessageWithProfile(p data.CodecProfile) (string, error) {
+	var code byte
+	if c.enc != nil {
+		code = c.enc.DataCoding()
+	}
+	return c.GetMessageWithEncoding(p.FromDataCoding(code))
 }
 
 // GetMessage returns underlying message.
@@ -339,7 +348,7 @@ func (c *ShortMessage) marshal(b *ByteBuffer, withDataCoding bool) (err error) {
 	defer func() { b.setError(err) }()
 	header, err := c.headerBytes()
 	if err == nil && len(header)+len(c.messageData) > 255 {
-		err = errors.ErrShortMessageLengthTooLarge
+		err = ErrShortMessageLengthTooLarge
 	}
 	if err != nil {
 		return err

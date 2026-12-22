@@ -1,17 +1,25 @@
 package data
 
-import (
-	"testing"
+import "testing"
 
-	"github.com/stretchr/testify/require"
-)
-
-func TestDefaultNpi(t *testing.T) {
-	SetDefaultNpi(13)
-	require.EqualValues(t, 13, GetDefaultNpi())
-}
-
-func TestDefaultTon(t *testing.T) {
-	SetDefaultTon(19)
-	require.EqualValues(t, 19, GetDefaultTon())
+func TestIndependentDefaults(t *testing.T) {
+	a := DefaultAddressDefaults()
+	a.TON, a.NPI = 19, 13
+	if a == DefaultAddressDefaults() || DefaultAddressDefaults() != (AddressDefaults{}) {
+		t.Fatal("address defaults shared")
+	}
+	for _, enc := range []Encoding{ASCII, GSM7BITPACKED, GSM7BIT, nil} {
+		t.Run("profile", func(t *testing.T) {
+			t.Parallel()
+			profile := CodecProfile{DefaultAlphabet: enc}
+			for code := range 256 {
+				if profile.FromDataCoding(byte(code)).DataCoding() != byte(code) {
+					t.Fatalf("lost coding %d", code)
+				}
+			}
+			if DefaultGSM7() != GSM7BIT || profile.DefaultGSM7() == nil {
+				t.Fatal("invalid default")
+			}
+		})
+	}
 }

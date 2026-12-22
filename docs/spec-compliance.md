@@ -79,7 +79,7 @@ ISO-8859 mappings use the Unicode tables above.
 
 SMPP v3.4 §3.3 permits supporting longer variable-length parameters. Receive and
 marshal preserve representable fields, allowing a transit SMSC to forward
-accepted traffic. Strict specification maxima are available through Validate.
+accepted traffic. Use `ValidateMaxima` for strict field maxima and `Validate` for v3.4 semantics.
 
 | Field | Receive | Marshal/send | Construction / Validate | Reason |
 | --- | --- | --- | --- | --- |
@@ -270,11 +270,23 @@ Protocol error and close-path response writes use the [write deadline
 policy](../README.md#write-deadlines), including a bounded fallback when
 WriteTimeout is non-positive.
 
+### Credential handling
+
+The bind and outbind password fields (v3.4 §§4.1–4.2) retain wire octets in
+`data.Secret`, also used by client and server configurations. Formatting,
+text and JSON serialization and slog redact the secret. Authentication
+compares fixed-size digests with `subtle.ConstantTimeCompare`. Hashing
+processes the entire input. No digest is stored. The former `errors/`
+package has been removed. The `pdu` package owns the sentinel errors and
+preserves the underlying causes through `Unwrap`.
+
 ### EncodeError
 
 Encoding failures are available through `ByteBuffer.Err()` and `errors.Is(err,
 pdu.ErrEncode)`. `Connection.WritePDU` returns `*pdu.EncodeError` with the
-offending PDU; `OnSubmitError` receives it while the session stays connected.
+offending PDU and a snapshot of its command ID and sequence number.
+`OnSubmitError` receives it while the session stays connected. Formatted
+diagnostics and JSON exclude the PDU and arbitrary cause text.
 Check buffer errors before writing marshalled bytes. The buffer's error text is
 the cause alone; `*pdu.EncodeError` and the bind error add "cannot encode PDU"
 once.
@@ -290,7 +302,7 @@ remains open.
 
 ### Validation
 
-`pdu.Validate(p)` is an opt-in check of all mandatory-field maxima from SMPP
+`pdu.ValidateMaxima(p)` is an opt-in check of all mandatory-field maxima from SMPP
 v3.4 Tables 4-1–4-30 and §§5.2.21–24. It joins `*pdu.ValidationError` values,
 with a field name, suggested command_status (§5.1.3), and an underlying cause.
 It examines supplied fields even if an error response omits its body.
@@ -318,8 +330,34 @@ DataSM and AlertNotification addresses allow 65 (Tables 4-20/4-30); other SME
 addresses allow 21. In strict v3.4 validation, unused deliver_sm times and
 deliver_sm_resp message_id must be NULL (Tables 4-18/4-19).
 
-Time syntax and the exact 1-or-17 size rule are not checked by this maximum
-validator.
+`ValidateWith` selects `ValidationProfileMaxima`, `ValidationProfileV34`
+(the `Validate` default) or `ValidationProfileV5Compat`. Each rejects nil
+PDUs. Semantic checks cover embedded NUL, encoded UDH bounds, 1–254
+destinations (§5.2.24), mutual exclusion of nonempty short_message and
+message_payload (§§4.4.1, 4.6.1, 5.3.2.32), time syntax and typed TLVs.
+V5Compat accepts valid deliver_sm times for forwarding to another message
+centre (v5 Table 4-22, §§4.7.23.1–2) and checks congestion_state
+(v5 §4.8.4.18, tag `0x0428`, one octet in 0–100). This choice never
+negotiates or enables a v5 session.
+
+`pdu.ParseTime` accepts an empty string or 16 ASCII characters before NUL
+(§7.1.1). `FormatAbsolute` supports quarter-hours from −48 through +48 and
+truncates fractions to tenths. Parsing retains a negative zero offset.
+The provisional century is 2000, with explicit calendar revalidation in
+`AbsoluteTime.Time` (Appendix C). The relative policy uses elapsed years
+0–99, months 0–11, days 0–30, hours 0–23, minutes and seconds 0–59.
+`FormatRelative` writes the recommended zero fillers before R and parsing
+requires them (§7.1.1.2). `AddTo` uses Go calendar normalization for years,
+months and days before adding elapsed time. A nonempty query_sm_resp
+final_date must denote an absolute instant (v3.4 Table 4-23).
+
+Typed lookups read the first occurrence and distinguish absence from invalid
+values. Validation checks each listed fixed width, including repeated TLVs.
+SAR requires a two-octet reference and one-octet total and sequence, with
+1 ≤ sequence ≤ total (§§5.3.2.22–24). `SetSAR` preserves later duplicates.
+Callback numbers carry one mode octet, TON, NPI and 1–16 digit octets
+(§5.3.2.36). `MessagePayload` returns owned bytes even when used for forwarding.
+Unknown tags and raw ordering remain available on the PDU (§3.2.4.1).
 
 SMPP v3.4 §3.1 defines C-Octet strings as ASCII followed by NUL, but the field
 codecs preserve non-ASCII non-NUL octets used in Latin-1/UTF-8 alphanumeric
@@ -334,6 +372,24 @@ can therefore construct and send a submit_sm address exceeding its 21-octet
 field maximum; a strict SMSC may reject it.
 
 This tolerance lets a transit SMSC forward accepted traffic.
+
+### Delivery receipts
+
+`dlr.FromPDU` checks the esm_class type bits for `0x04` or `0x20`
+(§5.2.12). It reads short_message or message_payload and reconciles the
+first receipted_message_id, message_state and network_error_code TLVs
+(§§5.3.2.12, 5.3.2.31–32, 5.3.2.35). The ID remains opaque. State 7 is
+UNKNOWN (§5.2.28). The three-octet network code is separate from the
+carrier's text error. Missing optional fields, malformed TLVs and conflicts
+produce diagnostics. A usable receipt requires an ID and a state.
+
+Appendix B describes a vendor-specific example. Strict formatting applies
+Tables B-1 and B-2, with up to ten decimal ID digits, padded three-digit
+counts, two ten-digit dates, a final-state token, a three-octet error and
+at most twenty excerpt octets. Carrier mode permits longer tokens, omitted
+fields and 12- or 14-digit dates. Receipt times carry no zone. UTC represents
+the wall clock without a local conversion. Zero or impossible dates retain
+their raw spelling with `Valid=false`. Parsing stops at the text label.
 
 ### Response bodies
 
@@ -834,38 +890,17 @@ ESC. These differ from the former local inference.
 text: it extracts with `gsm7.Unpack7Bit`, rejects counts beyond the available
 payload, then decodes exactly that many septets. Count `-1` selects inferred
 CR decoding. Raw septets are available directly through these go-sms APIs.
-Legacy packed PDU setters share the public decoder's replaceable `GSM7BIT`
-alphabet, including through custom wrappers. Alphabet resolution always
-removes packing: a configured replacement keeps its locking and single-shift
-tables with `Packed: false`; a legacy packed replacement resolves to the
-built-in unpacked alphabet without consulting the variable again. Custom
-unpacked alphabets retain their conversion and need not implement `Splitter`
-for the legacy packed PDU path. PDU construction, decoding and splitting apply
-packing or unpacking exactly once. Legacy packed construction includes the
-replacement's configured NLI IEs on every segment (TS 23.040
-§§9.2.3.24.15–16). Explicitly configured default-table packed codecs retain
-their default alphabet during PDU decoding. Standalone configured codec
-`Decode` uses its selected tables and has no UDH to interpret. PDU receive
-decoding instead selects tables from received NLI IEs; absent IEs select the
-corresponding default tables, including when the receive codec was configured
-with national-language tables. Received NLI IEs take precedence over codec
-table options.
-
-`FromDataCoding(0)` resolves the current `GSM7BIT`, rather than a saved initial
-codec. Assigning `GSM7BIT = GSM7BITPACKED` therefore makes data_coding 0 packed;
-a configured packed replacement does likewise. A custom replacement supplies
-its selected conversion. The returned codec preserves wire coding 0 even if
-the replacement advertises a different coding. Configure the variable before
-concurrent use: access is not synchronized. `DefaultGSM7` is the effective
-default lookup: a nil `GSM7BIT` selects the built-in unpacked default codec.
-Coding lookup, encoding selection, text constructors and packed alphabet
-resolution all use that policy. Nil text encoding arguments resolve the
-effective default before selecting NLI IEs. Raw setters retain nil in
-`Encoding()` and marshal data_coding 0 regardless of the replacement's coding.
-`GetMessageWithEncoding(nil)` uses the effective default without changing the
-stored encoding. `Split()` resolves nil on every returned message to the
-effective codec, retaining its data_coding as before.
-Thus an ASCII default gives split results coding 1. A message that fits resolves
+Built-in codecs are immutable. `data.CodecProfile` chooses an SMSC-specific
+default alphabet and retains the data_coding octet through `FromDataCoding`
+(v3.4 §5.2.19). An unset profile uses unpacked GSM7. The profile's packed
+decoder removes packing once and retains configured tables. Short message
+receive decoding uses `GetMessageWithProfile` and selects tables from NLI
+IEs, falling back to default tables when absent. Sending with `NewGSM7`
+includes the selected NLI IEs on every segment (TS 23.040 §§9.2.3.24.15–16).
+Raw setters retain nil encoding and marshal coding 0. `Split()` resolves
+nil on the returned parts. `data.AddressDefaults` likewise supplies local
+TON and NPI values to `pdu.NewAddressWithDefaults` (§§5.2.5–6).
+A message that fits resolves
 the source in place unless a conflicting TLV must be removed. A rebuilt result leaves the source unchanged, including
 one part produced by replacing several staged concatenation IEs;
 `SubmitSM.Split` gives it a new PDU with a fresh sequence number, UDHI set and
@@ -873,8 +908,6 @@ SAR TLVs removed (TS 23.040 §§9.2.3.24.1, 9.2.3.24.8).
 These corrections are listed in
 the [behavior-change table](../README.md#pdus-and-encoding).
 
-Standalone packed codecs remain independent of that variable, and `NewGSM7`
-sending keeps its explicit tables.
 Getters retain known original text only while its encoding matches the stored
 bytes and the current UDH contains every configured selector with its selected
 value (TS 23.040 §9.2.3.24.15–16).
@@ -908,11 +941,9 @@ versions in the baseline above. National-language single/locking shift tables
 are specified in §6.2.1.2 and Annex A.
 
 `data.FindEncoding` tries go-sms's `gsm7.Encode` with its default alphabet and
-default extension table (TS 23.038 §§6.2.1–6.2.1.1). It selects `GSM7BIT` only
-if both that default-table check and the actual `GSM7BIT` codec accept the text;
-otherwise it selects `UCS2`. This also applies when the public `GSM7BIT`
-variable has been replaced: replacing it with `ASCII` makes `£` select UCS2,
-so the returned codec can encode and split it. With the initial codec, `£`,
+default extension table (TS 23.038 §§6.2.1–6.2.1.1). A profile also verifies
+that its selected alphabet accepts the text. An ASCII profile will choose
+UCS2 for `£`. With the built-in default, `£`,
 `é`, `Δ` and `€` select GSM7, while backtick, ESC, controls outside the alphabet,
 CJK and emoji select UCS2.
 Extension characters consume two septets. Empty text selects GSM7 when its
@@ -1112,8 +1143,8 @@ operator use cases overlap heavily with SMPP v3.4.
 The boundary must be version-explicit:
 
 - Keep the existing public API compatible with SMPP v3.4.
-- Add v5-only PDUs, fields, constants, and validation behind a separate package
-  boundary.
+- Keep future v5 commands separate from the explicit compatibility checks
+  for deliver_sm timestamps and congestion_state.
 - Share only binary-identical internals such as header framing, TLV encoding,
   connection state, and request-window primitives.
 - Negotiate and validate `interface_version` explicitly rather than promoting
@@ -1124,7 +1155,7 @@ The boundary must be version-explicit:
 ### Validation and interoperability
 
 The [Policies](#policies) table distinguishes framing checks from strict field
-maxima. `Validate` does not check time syntax or the exact 1-or-17 size rule.
+maxima. `ValidateMaxima` checks lengths alone. `Validate` also checks syntax.
 Application handlers remain responsible for processing and validating request
 fields. Pre-v3.4 message IDs and optional parameters require the version rules
 in [Bind and session states](#bind-and-session-states) and

@@ -20,7 +20,7 @@ func main() {
 	auth := gosmpp.Auth{
 		SMSC:       "127.0.0.1:2775",
 		SystemID:   "esme",
-		Password:   "secret",
+		Password:   gosmpp.NewSecret("secret"),
 		SystemType: "",
 	}
 

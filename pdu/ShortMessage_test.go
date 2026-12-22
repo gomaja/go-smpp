@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/gomaja/go-smpp/data"
-	"github.com/gomaja/go-smpp/errors"
 	"github.com/gomaja/go-sms/encoding/gsm7"
 	smsucs2 "github.com/gomaja/go-sms/encoding/ucs2"
 
@@ -148,7 +147,7 @@ func TestShortMessageAcceptsWireLength255(t *testing.T) {
 				wire := decodeTestFrame(cmd, append(body, payload...))
 				parsed, err := Parse(bytes.NewReader(wire))
 				require.NoError(t, err)
-				require.Equal(t, n == 255, Validate(parsed) != nil)
+				require.Equal(t, n == 255, ValidateMaxima(parsed) != nil)
 				var message ShortMessage
 				switch v := parsed.(type) {
 				case *SubmitSM:
@@ -473,7 +472,7 @@ func TestShortMessage(t *testing.T) {
 
 	t.Run("invalidSize", func(t *testing.T) {
 		var s ShortMessage
-		require.Equal(t, errors.ErrShortMessageLengthTooLarge,
+		require.Equal(t, ErrShortMessageLengthTooLarge,
 			s.SetMessageWithEncoding("agjwklgjkwPфngưỡngasdfasdfasdfasdagjwklgjkwPфngưỡngasdfasdfasdfasdagjwklgjkwPфngưỡngasdfasdfasdfasdagjwklgjkwPфngưỡngasdfasdfasdfasd", data.UCS2))
 	})
 

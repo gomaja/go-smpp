@@ -82,7 +82,7 @@ func TestShouldSplit(t *testing.T) {
 			"123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901": true,  // 141 chars
 		}
 
-		splitter, ok := ASCII.(Splitter)
+		splitter, ok := Encoding(ASCII).(Splitter)
 		require.True(t, ok, "ASCII must implement Splitter interface")
 		for k, v := range expect {
 			ok := splitter.ShouldSplit(k, octetLim)
@@ -99,7 +99,7 @@ func TestShouldSplit(t *testing.T) {
 			"123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901": true,  // 141 chars
 		}
 
-		splitter, ok := LATIN1.(Splitter)
+		splitter, ok := Encoding(LATIN1).(Splitter)
 		require.True(t, ok, "LATIN1 must implement Splitter interface")
 		for k, v := range expect {
 			ok := splitter.ShouldSplit(k, octetLim)
@@ -109,7 +109,7 @@ func TestShouldSplit(t *testing.T) {
 
 	t.Run("testShouldSplit_CYRILLIC", func(t *testing.T) {
 		octetLim := uint(140)
-		splitter, ok := CYRILLIC.(Splitter)
+		splitter, ok := Encoding(CYRILLIC).(Splitter)
 		require.True(t, ok, "CYRILLIC must implement Splitter interface")
 
 		// 140 Cyrillic chars
@@ -123,7 +123,7 @@ func TestShouldSplit(t *testing.T) {
 
 	t.Run("testShouldSplit_HEBREW", func(t *testing.T) {
 		octetLim := uint(140)
-		splitter, ok := HEBREW.(Splitter)
+		splitter, ok := Encoding(HEBREW).(Splitter)
 		require.True(t, ok, "HEBREW must implement Splitter interface")
 
 		// 140 Hebrew chars
@@ -144,7 +144,7 @@ func TestShouldSplit(t *testing.T) {
 			"123123123112312312311231231231123123123112312312311231231231123123123112312312311231231231123123123112312312311231231231123123123112342212121": true,
 		}
 
-		splitter, _ := GSM7BIT.(Splitter)
+		splitter := GSM7BIT
 		for k, v := range expect {
 			ok := splitter.ShouldSplit(k, octetLim)
 			require.Equalf(t, ok, v, "Test case %s", k)
@@ -160,7 +160,7 @@ func TestShouldSplit(t *testing.T) {
 			"ợÁÊGỷẹííỡỮÂIỆàúễẠỮỊệÂỖÍắẵYẠừẲíộờíẵỠựẤằờởể̃ởỵởềệổồUỡỵầễÁÝởÝNè̉ỚổôỊộợKỨệ́": true,  /* 71 UCS2 chars */
 		}
 
-		splitter, _ := UCS2.(Splitter)
+		splitter := UCS2
 		for k, v := range expect {
 			ok := splitter.ShouldSplit(k, octetLim)
 			require.Equalf(t, ok, v, "Test case %s", k)
@@ -180,7 +180,7 @@ func TestShouldSplit(t *testing.T) {
 			"|}€€|]|€[~€^]€~{~^{|]]|[{|~€^|]^[[{€^]^{€}}^~~]€]~€[€€[]~~[}}]{^}{|}~~]]€^{^|€{^{":                                                                                 true,  /* 81 escape chars */
 		}
 
-		splitter, _ := GSM7BITPACKED.(Splitter)
+		splitter := GSM7BITPACKED
 		for k, v := range expect {
 			ok := splitter.ShouldSplit(k, octetLim)
 			require.Equalf(t, ok, v, "Test case %s", k)
@@ -193,7 +193,7 @@ func TestSplit(t *testing.T) {
 	t.Run("testSplitASCII", func(t *testing.T) {
 		// 212 ASCII chars - should split into 2 segments: 134 + 78
 		msg := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-		splitter, ok := ASCII.(Splitter)
+		splitter, ok := Encoding(ASCII).(Splitter)
 		require.True(t, ok)
 
 		segments, err := splitter.EncodeSplit(msg, 134)
@@ -213,7 +213,7 @@ func TestSplit(t *testing.T) {
 	t.Run("testSplitCYRILLIC", func(t *testing.T) {
 		// 200 Cyrillic chars - should split into 2 segments
 		msg := "аааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааааа"
-		splitter, ok := CYRILLIC.(Splitter)
+		splitter, ok := Encoding(CYRILLIC).(Splitter)
 		require.True(t, ok)
 
 		segments, err := splitter.EncodeSplit(msg, 134)
@@ -233,7 +233,7 @@ func TestSplit(t *testing.T) {
 	t.Run("testSplitHEBREW", func(t *testing.T) {
 		// 200 Hebrew chars - should split into 2 segments
 		msg := "אאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאאא"
-		splitter, ok := HEBREW.(Splitter)
+		splitter, ok := Encoding(HEBREW).(Splitter)
 		require.True(t, ok)
 
 		segments, err := splitter.EncodeSplit(msg, 134)
@@ -261,7 +261,7 @@ func TestSplit(t *testing.T) {
 	t.Run("testSplitLATIN1", func(t *testing.T) {
 		// 213 'a' characters - should split into 2 segments: 134 + 79
 		msg := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-		splitter, ok := LATIN1.(Splitter)
+		splitter, ok := Encoding(LATIN1).(Splitter)
 		require.True(t, ok)
 
 		segments, err := splitter.EncodeSplit(msg, 134)
@@ -282,7 +282,7 @@ func TestSplit(t *testing.T) {
 		// Test with LATIN1 special characters (é, ñ, ü, etc.)
 		// 150 chars total - should split into 2 segments: 134 + 16
 		msg := "Héllo Wörld! Thís ís á tëst mëssägé wíth spëcíäl chäräctërs. Lét's sëé höw ít splíts. Möré téxt tö réäch thé límít. Änd ëvén möré tëxt tö mäké ít längér."
-		splitter, ok := LATIN1.(Splitter)
+		splitter, ok := Encoding(LATIN1).(Splitter)
 		require.True(t, ok)
 
 		segments, err := splitter.EncodeSplit(msg, 134)
@@ -302,7 +302,7 @@ func TestSplit(t *testing.T) {
 	t.Run("testSplitLATIN1NoSplitNeeded", func(t *testing.T) {
 		// 100 chars - no split needed
 		msg := "This is a short message that does not need to be split because it is under the 134 octet limit here."
-		splitter, ok := LATIN1.(Splitter)
+		splitter, ok := Encoding(LATIN1).(Splitter)
 		require.True(t, ok)
 
 		segments, err := splitter.EncodeSplit(msg, 134)
@@ -546,7 +546,7 @@ func TestCustomEncoding(t *testing.T) {
 // measuring the budget in bytes both under-splits and emits over-budget
 // segments.
 func TestGSM7BitEscapeCharSeptets(t *testing.T) {
-	splitter, ok := GSM7BIT.(Splitter)
+	splitter, ok := Encoding(GSM7BIT).(Splitter)
 	require.True(t, ok)
 
 	t.Run("shouldSplitCountsEscapeCharsAsTwoSeptets", func(t *testing.T) {
@@ -629,7 +629,7 @@ func TestGSM7BitEscapeCharSeptets(t *testing.T) {
 // UTF-16 requires two code units for supplementary characters. Segment limits
 // are octets under 3GPP TS 23.040 section 9.2.3.24.
 func TestUCS2SplitEncodedOctetBoundaries(t *testing.T) {
-	splitter := UCS2.(Splitter)
+	splitter := UCS2
 	for _, tc := range []struct {
 		name, text string
 		limit      uint
@@ -683,7 +683,7 @@ func TestASCIIRejectsUnrepresentableText(t *testing.T) {
 	for _, text := range []string{"é", "😀", string([]byte{0xff})} {
 		encoded, err := ASCII.Encode(text)
 		require.Error(t, err, "accepted %q as %x", text, encoded)
-		_, err = ASCII.(Splitter).EncodeSplit(text, 134)
+		_, err = ASCII.EncodeSplit(text, 134)
 		require.Error(t, err)
 	}
 	encoded, err := ASCII.Encode(string([]byte{0, 127}))
@@ -695,7 +695,7 @@ func TestASCIIRejectsUnrepresentableText(t *testing.T) {
 }
 
 func TestGSM7SeptetSplitBoundaries(t *testing.T) {
-	splitter := GSM7BIT.(Splitter)
+	splitter := GSM7BIT
 	for _, limit := range []uint{160, 153} {
 		require.False(t, splitter.ShouldSplit(strings.Repeat("a", int(limit)), limit))
 		require.True(t, splitter.ShouldSplit(strings.Repeat("a", int(limit)+1), limit))
@@ -706,7 +706,7 @@ func TestGSM7SeptetSplitBoundaries(t *testing.T) {
 		require.Len(t, parts[0], int(limit)-1)
 		require.Equal(t, []byte{0x1b, 0x65, 'b'}, parts[1])
 	}
-	packed := GSM7BITPACKED.(Splitter)
+	packed := GSM7BITPACKED
 	require.False(t, packed.ShouldSplit(strings.Repeat("a", 160), 140))
 	require.True(t, packed.ShouldSplit(strings.Repeat("a", 161), 140))
 	for _, text := range []string{strings.Repeat("a", 153), strings.Repeat("a", 152) + "€"} {
@@ -793,7 +793,7 @@ func TestCustomEncodingBaseEncoding(t *testing.T) {
 		custom := NewCustomEncoding(SMSCDefaultCoding, underlying)
 		base, ok := custom.(interface{ BaseEncoding() EncDec })
 		require.True(t, ok, "custom encoding must expose its selected codec")
-		require.Same(t, underlying, base.BaseEncoding())
+		require.Equal(t, underlying, base.BaseEncoding())
 		require.Equal(t, SMSCDefaultCoding, custom.DataCoding())
 	}
 }

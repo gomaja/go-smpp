@@ -386,7 +386,7 @@ func sessionSilentBindPeer(t *testing.T) (Auth, <-chan error, <-chan error, func
 		}
 		lifecycleWait(t, done)
 	}
-	return Auth{SMSC: ln.Addr().String(), SystemID: "synthetic", Password: "synthetic"}, bound, peerClosed, stopAccepting, stop
+	return Auth{SMSC: ln.Addr().String(), SystemID: "synthetic", Password: NewSecret("synthetic")}, bound, peerClosed, stopAccepting, stop
 }
 
 type sessionDispatchConnector struct {

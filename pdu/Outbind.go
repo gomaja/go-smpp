@@ -8,7 +8,7 @@ import (
 type Outbind struct {
 	base
 	SystemID string
-	Password string
+	Password Secret
 }
 
 // NewOutbind returns Outbind PDU.
@@ -34,18 +34,21 @@ func (c *Outbind) GetResponse() PDU {
 // SMPP v3.4 §3.3: support longer peer-issued credentials for interoperability.
 func (c *Outbind) Marshal(b *ByteBuffer) {
 	c.base.marshal(b, func(b *ByteBuffer) {
-		b.Grow(len(c.SystemID) + len(c.Password) + 2)
+		b.Grow(len(c.SystemID) + c.Password.Len() + 2)
 
 		_ = b.WriteCString(c.SystemID)
-		_ = b.WriteCString(c.Password)
+		_ = b.WriteCString(c.Password.Value())
 	})
 }
 
 // Unmarshal implements PDU interface.
 func (c *Outbind) Unmarshal(b *ByteBuffer) error {
 	return c.base.unmarshal(b, func(b *ByteBuffer) (err error) {
+		c.Password = Secret{}
 		if c.SystemID, err = b.ReadCString(); err == nil {
-			c.Password, err = b.ReadCString()
+			var password string
+			password, err = b.ReadCString()
+			c.Password = NewSecret(password)
 		}
 		return
 	}, data.OUTBIND)

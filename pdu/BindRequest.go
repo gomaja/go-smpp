@@ -20,7 +20,7 @@ const (
 type BindRequest struct {
 	base
 	SystemID         string
-	Password         string
+	Password         Secret
 	SystemType       string
 	InterfaceVersion byte
 	AddressRange     AddressRange
@@ -33,7 +33,6 @@ func NewBindRequest(t BindingType) (b *BindRequest) {
 		base:             newBase(),
 		BindingType:      t,
 		SystemID:         data.DFLT_SYSID,
-		Password:         data.DFLT_PASS,
 		SystemType:       data.DFLT_SYSTYPE,
 		AddressRange:     AddressRange{},
 		InterfaceVersion: data.SMPP_V34,
@@ -82,10 +81,10 @@ func (b *BindRequest) GetResponse() PDU {
 // SMPP v3.4 §3.3: support longer peer-issued credentials for interoperability.
 func (b *BindRequest) Marshal(w *ByteBuffer) {
 	b.base.marshal(w, func(w *ByteBuffer) {
-		w.Grow(len(b.SystemID) + len(b.Password) + len(b.SystemType) + 4)
+		w.Grow(len(b.SystemID) + b.Password.Len() + len(b.SystemType) + 4)
 
 		_ = w.WriteCString(b.SystemID)
-		_ = w.WriteCString(b.Password)
+		_ = w.WriteCString(b.Password.Value())
 		_ = w.WriteCString(b.SystemType)
 		_ = w.WriteByte(b.InterfaceVersion)
 		b.AddressRange.Marshal(w)
@@ -105,15 +104,21 @@ func (b *BindRequest) Unmarshal(w *ByteBuffer) error {
 		case data.BIND_TRANSCEIVER:
 			b.BindingType = Transceiver
 		}
-		if b.SystemID, err = w.ReadCString(); err == nil {
-			if b.Password, err = w.ReadCString(); err == nil {
-				if b.SystemType, err = w.ReadCString(); err == nil {
-					if b.InterfaceVersion, err = w.ReadByte(); err == nil {
-						err = b.AddressRange.Unmarshal(w)
-					}
-				}
-			}
+		b.Password = Secret{}
+		if b.SystemID, err = w.ReadCString(); err != nil {
+			return err
 		}
-		return
+		password, err := w.ReadCString()
+		if err != nil {
+			return err
+		}
+		b.Password = NewSecret(password)
+		if b.SystemType, err = w.ReadCString(); err != nil {
+			return err
+		}
+		if b.InterfaceVersion, err = w.ReadByte(); err != nil {
+			return err
+		}
+		return b.AddressRange.Unmarshal(w)
 	}, data.BIND_RECEIVER, data.BIND_TRANSMITTER, data.BIND_TRANSCEIVER)
 }

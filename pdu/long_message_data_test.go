@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/gomaja/go-smpp/data"
-	smpperrors "github.com/gomaja/go-smpp/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -157,7 +156,7 @@ func TestLongMessageDataStagedHeaders(t *testing.T) {
 	require.NoError(t, m.SetUDH(UDH{{ID: 0x80, Data: make([]byte, 132)}}))
 	require.NoError(t, m.SetLongMessageDataWithEncoding(make([]byte, 6), data.BINARY8BIT2))
 	parts, err := m.Split()
-	require.ErrorIs(t, err, smpperrors.ErrUDHTooLong)
+	require.ErrorIs(t, err, ErrUDHTooLong)
 	require.Nil(t, parts)
 }
 
@@ -279,7 +278,7 @@ func TestLongMessageDataSetterState(t *testing.T) {
 		b := NewBuffer(nil)
 		s.Marshal(b)
 		if size > 255 {
-			require.ErrorIs(t, b.Err(), smpperrors.ErrShortMessageLengthTooLarge)
+			require.ErrorIs(t, b.Err(), ErrShortMessageLengthTooLarge)
 		} else {
 			require.NoError(t, b.Err())
 		}
@@ -510,7 +509,7 @@ func FuzzLongMessageDataSplit(f *testing.F) {
 		}
 		limit := capacity(rebuiltOctets)
 		if limit <= 0 {
-			require.ErrorIs(t, err, smpperrors.ErrUDHTooLong)
+			require.ErrorIs(t, err, ErrUDHTooLong)
 			require.Nil(t, parts)
 			return
 		}

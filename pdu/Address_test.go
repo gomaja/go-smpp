@@ -94,3 +94,13 @@ func TestAddress(t *testing.T) {
 		require.Equal(t, fromHex("5f0d7068616e746f6d4f7065726100"), buf.Bytes())
 	})
 }
+
+func TestAddressDefaultsAreCopied(t *testing.T) {
+	defaults := AddressDefaults{TON: 5, NPI: 1}
+	a := NewAddressWithDefaults(defaults)
+	defaults.TON = 1
+	b := NewAddressWithDefaults(defaults)
+	if a.Ton() != 5 || a.Npi() != 1 || b.Ton() != 1 || NewAddress().Ton() != 0 {
+		t.Fatal("shared defaults")
+	}
+}

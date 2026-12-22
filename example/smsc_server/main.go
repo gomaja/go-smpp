@@ -22,7 +22,7 @@ func main() {
 	})
 	defer server.Stop()
 	if err := server.StartSystemID(gosmpp.SystemIDConfig{
-		SystemID: "esme", Password: "secret", MaxSessions: 4,
+		SystemID: "esme", Password: gosmpp.NewSecret("secret"), MaxSessions: 4,
 		ReadTimeout: 2 * time.Minute, WriteTimeout: 5 * time.Second,
 		EnquireLink: time.Minute,
 		OnPDU: func(_ gosmpp.ServerSessionInfo, request pdu.PDU) (pdu.PDU, bool) {

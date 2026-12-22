@@ -18,7 +18,7 @@ func TestOutbind(t *testing.T) {
 	v.SequenceNumber = 13
 
 	v.SystemID = "inventory"
-	v.Password = "password"
+	v.Password = NewSecret("password")
 
 	validate(t,
 		v,
@@ -30,15 +30,21 @@ func TestOutbind(t *testing.T) {
 func TestOutbindCredentialInteroperability(t *testing.T) {
 	p := NewOutbind().(*Outbind)
 	p.SystemID = strings.Repeat("I", 128)
-	p.Password = strings.Repeat("P", 128)
+	p.Password = NewSecret(strings.Repeat("P", 128))
 	b := NewBuffer(nil)
 	p.Marshal(b)
 	require.NoError(t, b.Err())
-	require.Equal(t, []byte(p.SystemID+"\x00"+p.Password+"\x00"), b.Bytes()[16:])
+	require.Equal(t, []byte(p.SystemID+"\x00"+p.Password.Value()+"\x00"), b.Bytes()[16:])
 	parsed, err := Parse(bytes.NewReader(b.Bytes()))
 	require.NoError(t, err)
 	require.Equal(t, p, parsed)
-	for _, field := range []*string{&p.SystemID, &p.Password} {
+	p.Password = NewSecret("A\x00B")
+	invalid := NewBuffer(nil)
+	p.Marshal(invalid)
+	require.ErrorIs(t, invalid.Err(), ErrEncode)
+	require.Empty(t, invalid.Bytes())
+	p.Password = Secret{}
+	for _, field := range []*string{&p.SystemID} {
 		old := *field
 		*field = "A\x00B"
 		invalid := NewBuffer(nil)

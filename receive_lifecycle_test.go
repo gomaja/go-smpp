@@ -135,7 +135,7 @@ func receiveLifecyclePair(t *testing.T, server bool) (net.Conn, *transceivable, 
 		return peer, trx, errorsReceived
 	}
 	srv, address := startTestServer(t, ServerSettings{OnError: func(err error) { errorsReceived <- err }})
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw"}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}); err != nil {
 		t.Fatal(err)
 	}
 	peer, response := bind(t, address, "sys", "pw", pdu.Transceiver)
@@ -574,7 +574,7 @@ func TestServerLifecycleStopWaitsForActiveHandlerAfterWriteFailure(t *testing.T)
 			var releaseOnce sync.Once
 			srv, listener := pipeServer(t, ServerSettings{}, 0)
 			t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
-			if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw", OnPDU: func(_ ServerSessionInfo, _ pdu.PDU) (pdu.PDU, bool) {
+			if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"), OnPDU: func(_ ServerSessionInfo, _ pdu.PDU) (pdu.PDU, bool) {
 				close(entered)
 				<-release
 				close(handlerDone)
@@ -644,7 +644,7 @@ func TestServerLifecycleConcurrentStopSystemIDJoinsShutdown(t *testing.T) {
 	var releaseOnce sync.Once
 	srv, listener := pipeServer(t, ServerSettings{}, 0)
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw",
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"),
 		OnPDU: func(_ ServerSessionInfo, _ pdu.PDU) (pdu.PDU, bool) {
 			close(entered)
 			<-release
@@ -722,7 +722,7 @@ func TestServerLifecycleHandlerResponseEncodeFailureLeavesSessionUsable(t *testi
 	invalid := pdu.NewSubmitSMResp().(*pdu.SubmitSMResp)
 	invalid.MessageID = "invalid\x00message"
 	srv, listener := pipeServer(t, ServerSettings{OnError: func(err error) { errorsReceived <- err }}, 0)
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw",
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"),
 		OnPDU: func(_ ServerSessionInfo, request pdu.PDU) (pdu.PDU, bool) {
 			invalid.SetSequenceNumber(request.GetSequenceNumber())
 			return invalid, false
@@ -866,7 +866,7 @@ func TestServerLifecycleNilResponseDoesNotWaitForOutboundCapacity(t *testing.T) 
 	gate := &receiveLifecycleWriteGate{Conn: conn, entered: make(chan struct{}), release: make(chan struct{}), err: errors.New("released write gate")}
 	processed := make(chan int32, 2)
 	srv, listener := pipeServer(t, ServerSettings{}, 0)
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw",
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"),
 		OnPDU: func(_ ServerSessionInfo, request pdu.PDU) (pdu.PDU, bool) {
 			processed <- request.GetSequenceNumber()
 			return nil, false

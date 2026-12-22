@@ -11,7 +11,7 @@ import (
 
 func TestEncodeErrorPrefixBuffer(t *testing.T) {
 	p := NewBindRequest(Transceiver)
-	p.Password = "synthetic\x00password"
+	p.Password = NewSecret("synthetic\x00password")
 	buf := NewBuffer(nil)
 	p.Marshal(buf)
 	require.ErrorIs(t, buf.Err(), ErrEncode)

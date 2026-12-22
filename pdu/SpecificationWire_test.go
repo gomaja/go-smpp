@@ -97,7 +97,7 @@ func checkSpecificationFields(t *testing.T, p PDU) {
 	switch c := p.(type) {
 	case *BindRequest:
 		require.Equal(t, "id", c.SystemID)
-		require.Equal(t, "pw", c.Password)
+		require.Equal(t, "pw", c.Password.Value())
 		require.Equal(t, "st", c.SystemType)
 		require.EqualValues(t, 0x34, c.InterfaceVersion)
 		require.Equal(t, AddressRange{Ton: 1, Npi: 9, AddressRange: "range"}, c.AddressRange)
@@ -108,7 +108,7 @@ func checkSpecificationFields(t *testing.T, p PDU) {
 		require.Equal(t, []byte{0x34}, field.Data)
 	case *Outbind:
 		require.Equal(t, "id", c.SystemID)
-		require.Equal(t, "pw", c.Password)
+		require.Equal(t, "pw", c.Password.Value())
 	case *SubmitSM:
 		address(c.SourceAddr, 1, 1, "src")
 		address(c.DestAddr, 2, 9, "dst")

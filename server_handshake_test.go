@@ -62,7 +62,7 @@ func (c *openBindDeadlineConn) SetWriteDeadline(d time.Time) error {
 func handshakeSession(wire []byte, writeErr error) (*serverSession, *handshakeConn) {
 	c := &handshakeConn{Reader: bytes.NewReader(wire), writeErr: writeErr}
 	srv := NewServer(ServerSettings{SystemID: "smsc", BindTimeout: time.Second})
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw"}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}); err != nil {
 		panic(err)
 	}
 	return newServerSession(c, srv), c
@@ -291,7 +291,7 @@ func TestServerHandshakeAllocationBound(t *testing.T) {
 
 func TestServerHandshakeUnknownPipelineTCP(t *testing.T) {
 	srv, addr := startTestServer(t, ServerSettings{SystemID: "smsc"})
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw"}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}); err != nil {
 		t.Fatal(err)
 	}
 	conn, err := net.Dial("tcp", addr)
@@ -311,7 +311,7 @@ func TestServerHandshakeUnknownPipelineTCP(t *testing.T) {
 
 func TestServerHandshakeLimitTCP(t *testing.T) {
 	srv, addr := startTestServer(t, ServerSettings{SystemID: "smsc"})
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw"}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ name, control, response string }{
@@ -343,7 +343,7 @@ func TestServerHandshakeLimitTCP(t *testing.T) {
 
 func TestServerHandshakeErrorsTCP(t *testing.T) {
 	srv, addr := startTestServer(t, ServerSettings{SystemID: "smsc"})
-	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw"}); err != nil {
+	if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw")}); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ name, wire, want string }{

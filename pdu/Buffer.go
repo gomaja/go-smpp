@@ -116,7 +116,7 @@ func (c *ByteBuffer) WriteBuffer(d *ByteBuffer) {
 func (c *ByteBuffer) writeString(st string, isCString bool, enc data.Encoding) (err error) {
 	defer func() { c.setError(err) }()
 	if isCString && bytes.IndexByte([]byte(st), 0) >= 0 {
-		return fmt.Errorf("C-Octet string contains an embedded terminator")
+		return errEmbeddedTerminator
 	}
 	if len(st) > 0 {
 		var payload []byte
@@ -138,7 +138,7 @@ func (c *ByteBuffer) writeString(st string, isCString bool, enc data.Encoding) (
 // WriteCString writes c-string.
 func (c *ByteBuffer) WriteCString(s string) error {
 	if bytes.IndexByte([]byte(s), 0) >= 0 {
-		err := fmt.Errorf("C-Octet string contains an embedded terminator")
+		err := errEmbeddedTerminator
 		c.setError(err)
 		return err
 	}

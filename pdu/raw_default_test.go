@@ -11,14 +11,6 @@ import (
 )
 
 func TestRawNilSplitWireCompatibility(t *testing.T) {
-	saved := data.GSM7BIT
-	t.Cleanup(func() { data.GSM7BIT = saved })
-	// Keep this fixture independent of the mutable default's current value.
-	codec, err := data.NewGSM7(data.GSM7Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	data.GSM7BIT = codec
 	for _, count := range []int{1, 170} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			packet := pdu.NewSubmitSM().(*pdu.SubmitSM)
@@ -63,7 +55,7 @@ func TestRawNilSplitWireCompatibility(t *testing.T) {
 	}
 }
 
-func TestGetMessageWithNilEncoding(t *testing.T) {
+func TestGetMessageWithProfileAlphabet(t *testing.T) {
 	initial := data.GSM7BIT
 	configured := func(packed bool) data.Encoding {
 		codec, err := data.NewGSM7(data.GSM7Options{Packed: packed, LockingShift: 1, SingleShift: 2})
@@ -86,10 +78,8 @@ func TestGetMessageWithNilEncoding(t *testing.T) {
 		{"nil", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			saved := data.GSM7BIT
-			t.Cleanup(func() { data.GSM7BIT = saved })
-			data.GSM7BIT = tc.codec
-			rawCodec := initial
+			profile := data.CodecProfile{DefaultAlphabet: tc.codec}
+			var rawCodec data.Encoding = initial
 			if tc.packed {
 				rawCodec = data.GSM7BITPACKED
 			} else if tc.name == "ASCII" {
@@ -114,7 +104,7 @@ func TestGetMessageWithNilEncoding(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						got, err := message.GetMessageWithEncoding(nil)
+						got, err := message.GetMessageWithEncoding(profile.DefaultGSM7())
 						if err != nil || got != text {
 							t.Fatalf("nil decode=%q,%v; want %q", got, err, text)
 						}
@@ -134,7 +124,7 @@ func TestGetMessageWithNilEncoding(t *testing.T) {
 				packet := pdu.NewSubmitSM().(*pdu.SubmitSM)
 				packet.Message, packet.EsmClass = message, data.SM_UDH_GSM
 				received := packedReviewReceived(t, packet)
-				got, err := received.GetMessageWithEncoding(nil)
+				got, err := received.GetMessageWithEncoding(profile.DefaultGSM7())
 				if err != nil || got != "ĞÁ" {
 					t.Fatalf("nil decode with NLI=%q,%v", got, err)
 				}
@@ -144,7 +134,7 @@ func TestGetMessageWithNilEncoding(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				got, err = plain.GetMessageWithEncoding(nil)
+				got, err = plain.GetMessageWithEncoding(profile.DefaultGSM7())
 				if err != nil || got != "è" {
 					t.Fatalf("nil decode without NLI=%q,%v; want è", got, err)
 				}

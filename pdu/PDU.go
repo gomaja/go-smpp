@@ -2,12 +2,11 @@ package pdu
 
 import (
 	"bytes"
-	stderrors "errors"
+	"errors"
 	"fmt"
 	"io"
 
 	"github.com/gomaja/go-smpp/data"
-	"github.com/gomaja/go-smpp/errors"
 )
 
 // PDU represents PDU interface.
@@ -105,7 +104,7 @@ func (c *base) unmarshal(b *ByteBuffer, bodyReader func(*ByteBuffer) error, comm
 	// SMPP v3.4 §§3.2.1, 5.1.1: command_length bounds this PDU,
 	// including when callers supply several frames to public Unmarshal.
 	if c.CommandLength < data.PDU_HEADER_SIZE || c.CommandLength > data.MAX_PDU_LEN {
-		return fmt.Errorf("%w (%d): %w", ErrInvalidCommandLength, c.CommandLength, errors.ErrInvalidPDU)
+		return fmt.Errorf("%w (%d): %w", ErrInvalidCommandLength, c.CommandLength, ErrInvalidPDU)
 	}
 	n := int(c.CommandLength) - data.PDU_HEADER_SIZE
 	if b.Len() < n {
@@ -129,7 +128,7 @@ func (c *base) unmarshal(b *ByteBuffer, bodyReader func(*ByteBuffer) error, comm
 		}
 		if !matched {
 			frame.Next(frame.Len())
-			return &DecodeError{Header: c.Header, Status: data.ESME_RINVCMDID, Err: errors.ErrUnknownCommandID}
+			return &DecodeError{Header: c.Header, Status: data.ESME_RINVCMDID, Err: ErrUnknownCommandID}
 		}
 	}
 	// Optional fields belong only to the current frame (§3.2.4.1).
@@ -280,7 +279,7 @@ func (c *base) GetSARConcatInfo() (totalParts, partNum byte, mref uint16, found 
 //
 // A MessagePayload parameter that is present but carries no data reports found = false, since
 // an empty payload is not usable as message content. Callers that need to distinguish an absent
-// parameter from a present-but-empty one should inspect OptionalParameters directly.
+// parameter from a present-but-empty one can use MessagePayload for an owned copy.
 //
 // The returned slice is the PDU's own buffer, not a copy; mutating it mutates the PDU.
 func (c *base) GetOptionalMessagePayload() (data []byte, found bool) {
@@ -304,7 +303,7 @@ func Parse(r io.Reader) (pdu PDU, err error) {
 
 	header := ParseHeader(headerBytes)
 	if header.CommandLength < 16 || header.CommandLength > data.MAX_PDU_LEN {
-		err = fmt.Errorf("%w (%d): %w", ErrInvalidCommandLength, header.CommandLength, errors.ErrInvalidPDU)
+		err = fmt.Errorf("%w (%d): %w", ErrInvalidCommandLength, header.CommandLength, ErrInvalidPDU)
 		return
 	}
 
@@ -331,14 +330,14 @@ func Parse(r io.Reader) (pdu PDU, err error) {
 		// fully consumed body allow an error response for this PDU.
 		status := data.ESME_RINVPARLEN
 		var field *decodeFieldError
-		if stderrors.As(err, &field) {
+		if errors.As(err, &field) {
 			status = field.status
 		}
 		// SMPP v3.4 §4.3: a frame too short for mandatory fields has
 		// an invalid command_length, even when the frame itself was fully read.
-		if stderrors.Is(err, io.EOF) || stderrors.Is(err, io.ErrUnexpectedEOF) || (stderrors.Is(err, ErrBufferNotEnoughByteToRead) && field == nil) {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || (errors.Is(err, ErrBufferNotEnoughByteToRead) && field == nil) {
 			status = data.ESME_RINVCMDLEN
-		} else if stderrors.Is(err, errors.ErrUnknownCommandID) {
+		} else if errors.Is(err, ErrUnknownCommandID) {
 			status = data.ESME_RINVCMDID
 		}
 		err = &DecodeError{Header: header, Status: status, Err: err}

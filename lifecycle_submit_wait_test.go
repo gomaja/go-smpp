@@ -66,7 +66,7 @@ func testLifecycleSubmitCloseCycle(t *testing.T, server, closeFirst bool) {
 	var peer net.Conn
 	if server {
 		srv := NewServer(ServerSettings{Address: "127.0.0.1:0"})
-		if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw",
+		if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"),
 			OnPDU: func(_ ServerSessionInfo, request pdu.PDU) (pdu.PDU, bool) {
 				forward()
 				return request.GetResponse(), false

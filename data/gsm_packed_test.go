@@ -85,7 +85,7 @@ func TestGSM7PackedSecondCRPaddingBudgets(t *testing.T) {
 		}
 	}
 	text = strings.Repeat("A", 152) + "\r"
-	parts, err := GSM7BITPACKED.(Splitter).EncodeSplit(text, 134)
+	parts, err := GSM7BITPACKED.EncodeSplit(text, 134)
 	if err != nil || len(parts) != 2 {
 		t.Fatalf("parts=%d err=%v", len(parts), err)
 	}

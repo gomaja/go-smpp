@@ -2,7 +2,6 @@ package pdu
 
 import (
 	"github.com/gomaja/go-smpp/data"
-	"github.com/gomaja/go-smpp/errors"
 )
 
 type pduGenerator func() PDU
@@ -42,5 +41,5 @@ func CreatePDUFromCmdID(cmdID data.CommandIDType) (PDU, error) {
 	if g, ok := pduMap[cmdID]; ok {
 		return g(), nil
 	}
-	return nil, errors.ErrUnknownCommandID
+	return nil, ErrUnknownCommandID
 }

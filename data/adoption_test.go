@@ -343,7 +343,7 @@ func TestAdoptionUCS2SplitterGuards(t *testing.T) {
 			t.Errorf("%T split BMP=%x,%v", enc, parts, err)
 		}
 	}
-	strict := data.UCS2Strict.(data.Splitter)
+	strict := data.UCS2Strict
 	if strict.ShouldSplit("😀", 140) {
 		t.Error("strict astral input must not request segmentation")
 	}
@@ -352,7 +352,7 @@ func TestAdoptionUCS2SplitterGuards(t *testing.T) {
 	if parts != nil || !errors.As(err, &astral) || astral.Index != 1 || astral.Rune != '😀' {
 		t.Errorf("strict split=%x,%T %v; want original-index strict error", parts, err, err)
 	}
-	compatibility := data.UCS2.(data.Splitter)
+	compatibility := data.UCS2
 	if compatibility.ShouldSplit("😀", 4) || !compatibility.ShouldSplit("😀", 3) {
 		t.Error("UTF16 astral must consume four octets")
 	}

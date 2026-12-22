@@ -90,7 +90,7 @@ import (
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	auth := gosmpp.Auth{SMSC: "127.0.0.1:2775", SystemID: "esme", Password: "secret"}
+	auth := gosmpp.Auth{SMSC: "127.0.0.1:2775", SystemID: "esme", Password: gosmpp.NewSecret("secret")}
 	session, err := gosmpp.NewSession(
 		gosmpp.TRXConnector(gosmpp.NonTLSDialer, auth),
 		gosmpp.Settings{
@@ -614,7 +614,7 @@ func main() {
 	})
 	defer server.Stop()
 	if err := server.StartSystemID(gosmpp.SystemIDConfig{
-		SystemID: "esme", Password: "secret", MaxSessions: 4,
+		SystemID: "esme", Password: gosmpp.NewSecret("secret"), MaxSessions: 4,
 		ReadTimeout: 2 * time.Minute, WriteTimeout: 5 * time.Second,
 		EnquireLink: time.Minute,
 		OnPDU: func(_ gosmpp.ServerSessionInfo, request pdu.PDU) (pdu.PDU, bool) {
@@ -753,26 +753,47 @@ contract](#close-and-the-callback-contract) for reentrant calls and wait cycles.
 
 ### Receive and send policy
 
-Marshal and transports check wire representability, allowing over-limit received
-fields to be forwarded. Call `pdu.Validate(p)` for all SMPP v3.4 mandatory-field
-maxima; its joined `*pdu.ValidationError` values identify fields and suggested
-response statuses. Setters enforce their construction limits.
+A transit SMSC can parse and forward representable fields, including overlong
+peer values, unknown TLVs and duplicates. Marshal rejects embedded NUL in a
+C-Octet String because it would terminate the field early. Constructors and
+setters apply their own limits. For example, an address setter accepts 64
+content octets, while submit_sm permits 20 plus the terminator.
 
-See [Policies](docs/spec-compliance.md#policies) for the full receive/send
-table.
+| Call | Checks |
+| --- | --- |
+| `pdu.ValidateMaxima(p)` | Mandatory field maxima, including per-command addresses, message and destination lengths |
+| `pdu.Validate(p)` | v3.4 maxima and semantics, including timestamps, embedded NUL, UDH structure, destination count, payload exclusivity, SAR and typed TLVs |
+| `pdu.ValidateWith(p, pdu.ValidationProfileV5Compat)` | The semantic checks with valid deliver_sm times allowed and congestion_state limited to 0–100 |
 
-Address does not know its containing PDU; call `pdu.Validate` before sending to
-enforce the per-PDU 21/65-octet limits (including NUL). Address setters accept
-up to 64 content octets for every PDU, and Marshal preserves them. An address
-accepted by the setter can exceed submit_sm's maximum and be rejected by a
-strict SMSC.
+All three reject nil and typed-nil PDUs. Inspect joined
+`*pdu.ValidationError` values for the field, suggested status and cause.
+`ValidationProfileMaxima` and `ValidationProfileV34` select the first two
+policies through `ValidateWith`. Parsing, marshaling and transports never
+invoke these checks automatically. See [Policies](docs/spec-compliance.md#policies).
 
-This allows a transit SMSC to forward accepted traffic.
+### Credentials and addressing
 
-`pdu.Validate` does not enforce time syntax or the exact 1-or-17-octet time size
-rule. Receive-side C-Octet fields are bounded by their frame; embedded NUL
-cannot be encoded because it would terminate a field early. Non-ASCII address
-octets are preserved for interoperability.
+Use `gosmpp.NewSecret(password)` for `Auth` and `SystemIDConfig`, and
+`pdu.NewSecret(password)` for `BindRequest` and `Outbind`. Both names expose
+`data.Secret`. The zero value is empty. Formatting, JSON, text marshaling and
+slog redact the value. `Equal` compares fixed-width SHA-256 digests in constant
+time. Only call `Value()` when plaintext is needed. A raw bind frame still
+contains the password, so protect the transport and keep wire dumps private.
+
+Address defaults are local values. Start with `data.DefaultAddressDefaults()`
+or use `pdu.NewAddressWithDefaults(pdu.AddressDefaults{TON: 1, NPI: 1})`.
+The constructor copies both octets.
+
+### SMPP times
+
+`pdu.ParseTime` distinguishes omitted, absolute and relative times. Use
+`pdu.FormatAbsolute(t)` for quarter-hour offsets through ±12 hours. It
+truncates to tenths of a second and emits positive zero for UTC.
+`AbsoluteTime.NegativeZero` records negative zero on input. Parsing checks
+calendar dates against 2000–2099. `parsed.Absolute.Time(2100)` checks the
+chosen century again, including leap day. Use
+`pdu.FormatRelative(pdu.RelativeTime{Days: 2, Hours: 3})` for an interval
+and `parsed.Relative.AddTo(base)` to apply one.
 
 ### DecodeError and EncodeError
 
@@ -792,6 +813,10 @@ the handler's `closeBind` decision still applies. Malformed alert_notification
 body fields are reported without a reply, since that command has no response
 (v3.4 §2.8).
 
+`EncodeError.CommandID` and `SequenceNumber` capture the failed command even
+if the caller later reuses the PDU. Use `errors.Is` and `errors.As` for causes.
+Diagnostics omit arbitrary codec error text and PDU bodies.
+
 ### Optional parameters
 
 `PDU.OptionalParameters` is an ordered `[]pdu.Field` that retains repeated TLVs.
@@ -808,6 +833,45 @@ earlier slice returned by `GetOptionalParameters`.
 
 The server advertises `pdu.TagScInterfaceVersion` on successful v3.4-or-later
 binds; older peers do not receive that TLV.
+
+On concrete PDUs, typed lookups such as `ReceiptedMessageID()`,
+`MessageState()`, `NetworkErrorCode()`, `SCInterfaceVersion()`, `SourcePort()`,
+`DestinationPort()`, `USSDServiceOp()`, `CongestionState()` and `SAR()`
+return a value, a presence flag and an error. Missing fields return false and
+nil. A malformed first occurrence returns true and an error. `MessagePayload()`
+returns a copy and a presence flag, even for an empty value. Use
+`SetSAR(pdu.SAR{Reference: 42, Total: 3, Sequence: 1})` to update the first
+instances together. `NewFieldCString`, `NewFieldMessageState`,
+`NewFieldNetworkErrorCode` and `NewFieldCallbackNumber` construct typed values.
+
+### Delivery receipts
+
+Import `github.com/gomaja/go-smpp/dlr`. Use `dlr.Parse(raw)` for carrier
+text or `dlr.FromPDU` for a deliver_sm or data_sm with text, TLVs or both.
+
+```go
+receipt, err := dlr.FromPDU(packet, dlr.ParseOptions{
+    PreferTLV: true, AllowUnknownState: true,
+})
+if err != nil {
+    return err
+}
+log.Printf("receipt %s state %s", receipt.MessageID, receipt.State)
+```
+
+The parser keeps IDs opaque and preserves every byte after `text:`. Inspect
+`Source`, `RawState`, `Diagnostics` and each date's `Raw`, `Precision` and
+`Valid` before using carrier data. Two-digit years default to 2000–2099.
+`ParseWithOptions` accepts a different `Century` such as 1900. `Parse` allows
+vendor state names. With explicit options, set `AllowUnknownState` to keep
+them. Text wins conflicts unless `PreferTLV` is set. By default `FromPDU`
+requires a receipt or intermediate notification marker. For a known peer
+that omits it, use `AllowUnmarked`. `RequireESMClass` overrides that opt-out.
+
+`dlr.Format(receipt, dlr.FormatOptions{})` writes carrier text and omits
+absent optional fields. Use `Strict: true` for Appendix B bounds, decimal IDs,
+three-digit counts, minute dates and final states. See the
+[receipt policy](docs/spec-compliance.md#delivery-receipts).
 
 ### User data headers
 
@@ -1047,33 +1111,26 @@ limitations](docs/spec-compliance.md#known-limitations).
 
 ### Packed GSM
 
-Legacy packed PDU setters and `data.DecodeGSM7Packed` share the replaceable
-`data.GSM7BIT` alphabet, including through `CustomEncoding` wrappers. Only
-its alphabet is borrowed: a packed replacement is resolved with packing off,
-retaining any `NewGSM7` locking and single-shift tables. Packing and unpacking
-happen once, after or before alphabet conversion. A custom unpacked alphabet
-continues to supply its own conversion.
+Built-in codecs are constants. `data.DefaultCodecProfile()` and the zero
+profile use unpacked GSM7. Select packed delivery for one SMSC by passing a
+profile explicitly.
 
-`data.FromDataCoding(0)` uses the current `data.GSM7BIT`, so assigning
-`data.GSM7BIT = data.GSM7BITPACKED` makes received data_coding 0 packed.
-A configured packed replacement has the same effect and supplies NLI IEs
-when constructing text messages. Set the variable before concurrent use;
-reads and writes are not synchronized. Received NLI IEs select the tables for
-each segment. In PDU decoding, a configured national-language codec uses the
-default tables when no NLI IEs are received.
+```go
+profile := data.CodecProfile{DefaultAlphabet: data.GSM7BITPACKED}
+outgoing, err := pdu.NewShortMessageWithEncoding("Hello", profile.FromDataCoding(0))
+if err != nil {
+    return err
+}
+text, err := outgoing.GetMessageWithProfile(profile)
+```
 
-`data.DefaultGSM7()` returns the effective default. If `data.GSM7BIT` is nil,
-it returns the built-in unpacked codec; coding lookup, encoding selection,
-default text construction and packed alphabet resolution use the same policy.
-Raw setters keep a nil encoding as nil and marshal data_coding 0, even if the
-default codec advertises another coding. `GetMessageWithEncoding(nil)` decodes
-using the effective default without changing the stored encoding.
-`Split()` resolves nil on every returned part, including an unchanged single
-part, and retains the effective codec's data_coding. For example, an ASCII
-default gives split results coding 1. A fitting message resolves the encoding in place unless a TLV must be removed. A rebuilt result leaves the source unchanged, even when replacing
-several staged concatenation IEs produces one part; `SubmitSM.Split` returns
-a new PDU with a fresh sequence number, UDHI set and SAR TLVs removed
-(TS 23.040 §§9.2.3.24.1, 9.2.3.24.8).
+`profile.FromDataCoding(code)` preserves the wire coding even if the
+profile alphabet advertises a different one. `profile.FindEncoding(text)`
+checks the default GSM repertoire and the selected codec before falling back
+to UCS2. `profile.DecodeGSM7Packed` uses that alphabet after unpacking once.
+Received NLI IEs select the segment's tables. Missing IEs select default tables.
+Raw setters keep nil encoding and send coding 0. `GetMessageWithEncoding(nil)`
+uses unpacked GSM7. `Split()` resolves nil on the returned parts.
 
 Standalone `data.GSM7BITPACKED.Encode` / `Decode` use the fixed default GSM
 tables. Sending with `data.NewGSM7` keeps its explicitly selected tables.
@@ -1113,9 +1170,13 @@ implementations as follows. The contracts above describe the resulting behavior.
 
 | Change | Replacement |
 | --- | --- |
+| The standalone `errors/` package was removed. | Match `pdu.ErrInvalidPDU`, `ErrUnknownCommandID`, `ErrInvalidTime`, `ErrShortMessageLengthTooLarge` and `ErrUDHTooLong` with `errors.Is`. |
+| Password fields use `data.Secret`. | Construct them with `NewSecret`. Read the server rejection summary through `ServerBindError.Error()`. |
+| Process-wide alphabet and TON/NPI setters are gone. | Pass `data.CodecProfile` and `data.AddressDefaults` by value. Use a `data.Encoding` variable when switching between built-ins. |
+| Standard status names follow Table 5-2. | Use numeric values for vendor extensions, `SM_STATE_UNKNOWN` for state 7 and `DFLT_REPLACE_IFP` for the default replacement flag. |
 | Optional parameters are an ordered slice; tag indexing can compile and panic. | Use `GetOptionalParam` / `GetOptionalParams`; read `field.Tag` when ranging. Use `RegisterOptionalParam` to replace or `AppendOptionalParam` to append. |
 | Clearing optional parameters detaches the slice. | Use `ClearOptionalParameters`; earlier slices are independent of later appends. |
-| Marshal enforces representation, rather than every v3.4 maximum. | Call `pdu.Validate` for strict field maxima, including per-PDU address lengths. |
+| Marshal enforces representation, rather than every v3.4 maximum. | Call `pdu.ValidateMaxima` for strict field maxima, including per-PDU address lengths. |
 | Encode failures are reported explicitly. | Check `ByteBuffer.Err()` and `errors.Is(err, pdu.ErrEncode)`; handle `*pdu.EncodeError`. |
 | The `ByteBuffer.Err()` message is now the cause alone. | Match with `errors.Is(err, pdu.ErrEncode)`, not the text. |
 | `ShortMessage.SetUDH`, `DestinationAddresses.Add`, `ShortMessage.Marshal` and `DestinationAddresses.Marshal` return errors. | Check each result; construction and marshaling can fail. |
@@ -1125,14 +1186,9 @@ implementations as follows. The contracts above describe the resulting behavior.
 | `UDH.GetConcatInfo` ignores invalid concatenation IEs and returns the last applicable valid IE. | A wrong-length IE, zero total or sequence, or sequence greater than total no longer hides an earlier valid IE. Receive examples use the same selection for reference width (TS 23.040 §§9.2.3.24, 9.2.3.24.1, 9.2.3.24.8). |
 | `UDH.UnmarshalBinary` and standalone `InfoElement.UnmarshalBinary` take copied IE data from go-sms; zero-length standalone IE data is nil. | Mutating the parse input no longer changes decoded IE data. Treat nil and empty IE data alike. Standalone underflows now use go-sms's `DecodeError` wrapping `tpdu.ErrUnderflow`; avoid matching the old error text. Errors consume zero bytes and leave the receiver unchanged. Empty or ignored headers still fail the strict UDH facade; malformed-final-IE errors use a generic message (TS 23.040 §9.2.3.24). |
 | Multipart raw NLI GSM rejects septets above `0x7f` during chunking. | Validate raw septets or supply text encoded with the selected GSM7 tables (TS 23.038 §§6.2.1–6.2.1.1; TS 23.040 §§9.2.3.24.1, 9.2.3.24.8). Payloads that already fit retain their prior acceptance. |
-| `data.FindEncoding` selects GSM7 by encodability in the default alphabet and default extension table, rather than ASCII membership. | `£`, `é`, `Δ` and `€` now select GSM7; backtick, ESC and controls outside the alphabet select UCS2. Extension characters consume two septets. If `GSM7BIT` has been replaced, that codec must also encode the text; for example, replacing it with `ASCII` makes `£` select UCS2. No national language tables are selected because the helper cannot return their IEs. With the initial codec, empty text selects GSM7; invalid UTF-8 selects UCS2, whose encoder still rejects it. 80 `£` characters now fit one segment instead of two (TS 23.038 §§6.2.1–6.2.1.1). |
+| `data.FindEncoding` selects GSM7 by encodability in the default alphabet and default extension table, rather than ASCII membership. | `£`, `é`, `Δ` and `€` now select GSM7; backtick, ESC and controls outside the alphabet select UCS2. Extension characters consume two septets. A profile with `ASCII` as its default alphabet selects UCS2 for `£`. No national language tables are selected because the helper cannot return their IEs. With the initial codec, empty text selects GSM7; invalid UTF-8 selects UCS2, whose encoder still rejects it. 80 `£` characters now fit one segment instead of two (TS 23.038 §§6.2.1–6.2.1.1). |
 | GSM7 text setters reject caller-supplied NLI IEs that conflict with the selected tables. | Select tables with `NewGSM7` and matching NLI IEs; rebuild the message when changing a previously selected table. |
 | GSM7 `ShortMessage.GetMessage` now honors received NLI IEs. | Decode each part using its own UDH; select packed representation explicitly for peers that use it. |
-| Replacing `GSM7BIT` with a packed codec no longer packs or unpacks twice in PDU construction, decoding or splitting. | The packed PDU path and `DecodeGSM7Packed` borrow only the replacement's alphabet, retaining configured tables with packing off. Custom unpacked alphabets still work. Standalone packed codecs retain their fixed default tables. |
-| A nil `GSM7BIT` consistently selects the built-in unpacked default codec. | `FromDataCoding(0)`, `FindEncoding`, default text constructors and packed paths use `data.DefaultGSM7()`; nil no longer causes a codec lookup or construction panic. Raw setters retain nil and wire coding 0. `Split()` resolves nil on returned messages, preserving the effective codec's data_coding as before. |
-| `GetMessageWithEncoding(nil)` uses the effective default. | Explicit nil decoding no longer panics and leaves the stored encoding unchanged. |
-| `FromDataCoding(0)` now uses the current `GSM7BIT` instead of the initial codec. | A packed replacement makes received data_coding 0 packed; a custom replacement supplies its alphabet. The received coding remains 0 even if the replacement advertises another value. Configure before concurrent use. |
-| Legacy packed PDU construction inherits the configured replacement's NLI tables; explicitly configured packed codecs keep their own alphabet during decoding and splitting. | Selected NLI IEs accompany every outgoing part. Received NLI IEs take precedence; a configured national-language codec without received NLI IEs uses the default tables (TS 23.038 §§6.2.1.2.4–5; TS 23.040 §§9.2.3.24.15–16). A custom unpacked alphabet need not implement `Splitter` when used by the legacy packed PDU path. Nil text encoding arguments resolve the effective default before table selection. Raw setters retain nil and marshal coding 0 until `Split()` resolves the returned messages' encodings. |
 | Multipart packed segmentation may end a segment on a zero septet, changing part counts and segment bytes. | Recalculate multipart estimates and wire expectations: 300 `@` with caller UDH `02 80 00` now splits into 150/150 septets rather than 149/149/2. Single-message encodings are unchanged; boundaries follow the CR receive rule (TS 23.038 §6.1.2.3.1). |
 | Splitting retains a caller-selected 16-bit concatenation reference width. | Account for the complete header size; generated references, counts and part numbers still replace the old values. |
 | `SubmitSM.Split` now returns a new PDU when replacing several staged concatenation IEs rebuilds a message into one part, instead of returning the unsplit source. | Use the returned PDU; it contains the rebuilt UDH, a fresh sequence number and UDHI, with SAR TLVs removed (TS 23.040 §§9.2.3.24.1, 9.2.3.24.8). |

@@ -7,7 +7,6 @@ import (
 	"sync/atomic"
 
 	"github.com/gomaja/go-smpp/data"
-	smpperrors "github.com/gomaja/go-smpp/errors"
 	"github.com/gomaja/go-sms/encoding/gsm7"
 	"github.com/gomaja/go-sms/encoding/tpdu"
 )
@@ -143,7 +142,7 @@ func newLayout(header UDH, alpha tpdu.Alphabet) (segmentLayout, error) {
 	n := header.EncodedLen()
 	limit, err := tpdu.UserDataCapacity(alpha, n)
 	if err != nil || limit <= 0 {
-		return segmentLayout{}, smpperrors.ErrUDHTooLong
+		return segmentLayout{}, ErrUDHTooLong
 	}
 	octets, _ := tpdu.UserDataCapacity(tpdu.Alpha8Bit, n)
 	return segmentLayout{header: header, limit: limit, octets: octets, fill: packedFillBits(n)}, nil
@@ -216,7 +215,7 @@ func (c *ShortMessage) prepareSegments(opts SplitOptions) (preparedSegments, err
 		}
 	}
 	if c.headerLength() < 0 {
-		return p, smpperrors.ErrUDHTooLong
+		return p, ErrUDHTooLong
 	}
 	alpha := segmentationAlphabet(p.enc)
 	if limit := c.payloadLimit(); len(payload) <= limit {
@@ -341,7 +340,7 @@ func splitEncoded(src []byte, alpha tpdu.Alphabet, first, next int) ([][]byte, e
 		}
 	}
 	if n == 0 {
-		return nil, smpperrors.ErrUDHTooLong
+		return nil, ErrUDHTooLong
 	}
 	head, err := tpdu.SplitUserData(src[:n], alpha, first)
 	if err != nil {

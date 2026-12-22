@@ -136,7 +136,7 @@ func TestServerLifecycleStopFromOtherServerCallbackJoins(t *testing.T) {
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	defer unblock()
 	b, addr := startTestServer(t, ServerSettings{})
-	if err := b.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw",
+	if err := b.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"),
 		OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) {
 			close(entered)
 			<-release
@@ -168,7 +168,7 @@ func TestServerLifecycleStopFromOtherSessionCallbackJoins(t *testing.T) {
 			unblock := func() { releaseOnce.Do(func() { close(release) }) }
 			defer unblock()
 			srv, addr := startTestServer(t, ServerSettings{})
-			if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: "pw",
+			if err := srv.StartSystemID(SystemIDConfig{SystemID: "sys", Password: NewSecret("pw"),
 				OnPDU: func(_ ServerSessionInfo, p pdu.PDU) (pdu.PDU, bool) {
 					close(entered)
 					<-release

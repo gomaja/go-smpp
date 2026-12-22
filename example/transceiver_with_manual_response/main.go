@@ -20,7 +20,7 @@ func main() {
 	defer cancel()
 	session, err := gosmpp.NewSession(
 		gosmpp.TRXConnector(gosmpp.NonTLSDialer, gosmpp.Auth{
-			SMSC: "127.0.0.1:2775", SystemID: "esme", Password: "secret",
+			SMSC: "127.0.0.1:2775", SystemID: "esme", Password: gosmpp.NewSecret("secret"),
 		}),
 		gosmpp.Settings{
 			EnquireLink: time.Minute, ReadTimeout: 2 * time.Minute,

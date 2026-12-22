@@ -89,11 +89,9 @@ func TestSelectedPoundFitsOneSegment(t *testing.T) {
 }
 
 func TestFindEncodingReplacement(t *testing.T) {
-	saved := data.GSM7BIT
-	t.Cleanup(func() { data.GSM7BIT = saved })
-	data.GSM7BIT = data.ASCII
+	profile := data.CodecProfile{DefaultAlphabet: data.ASCII}
 
-	enc := data.FindEncoding("£")
+	enc := profile.FindEncoding("£")
 	require.Equal(t, data.UCS2, enc)
 	encoded, err := enc.Encode("£")
 	require.NoError(t, err)
@@ -111,8 +109,8 @@ func TestFindEncodingReplacement(t *testing.T) {
 	require.Equal(t, text, joined)
 
 	// A replacement must accept the input, but cannot widen the default repertoire.
-	require.Equal(t, data.ASCII, data.FindEncoding("ASCII"))
-	require.Equal(t, data.UCS2, data.FindEncoding("`"))
+	require.Equal(t, data.ASCII, profile.FindEncoding("ASCII"))
+	require.Equal(t, data.UCS2, profile.FindEncoding("`"))
 }
 
 func TestSelectedExtensionSegmentBudgets(t *testing.T) {

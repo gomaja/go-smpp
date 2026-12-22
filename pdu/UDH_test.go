@@ -9,7 +9,7 @@ import (
 func TestUDHDeclaredBoundary(t *testing.T) {
 	for _, raw := range [][]byte{
 		{}, {5, 0, 3, 1, 2}, {2, 0, 3, 'A', 'B', 'C', 'D'},
-		{6, 0, 3, 1, 2, 1, 0x70, 'A'}, {1, 0},
+		{6, 0, 3, 1, 2, 1, 0x80, 'A'}, {1, 0},
 	} {
 		u := UDH{NewIEConcatMessage(2, 1, 7)}
 		n, err := u.UnmarshalBinary(raw)
@@ -18,10 +18,10 @@ func TestUDHDeclaredBoundary(t *testing.T) {
 		require.Equal(t, UDH{NewIEConcatMessage(2, 1, 7)}, u)
 	}
 	var u UDH
-	n, err := u.UnmarshalBinary([]byte{7, 0, 3, 1, 2, 1, 0x70, 0, 'A'})
+	n, err := u.UnmarshalBinary([]byte{7, 0, 3, 1, 2, 1, 0x80, 0, 'A'})
 	require.NoError(t, err)
 	require.Equal(t, 8, n)
-	require.Equal(t, UDH{{ID: 0, Data: []byte{1, 2, 1}}, {ID: 0x70}}, u)
+	require.Equal(t, UDH{{ID: 0, Data: []byte{1, 2, 1}}, {ID: 0x80}}, u)
 }
 
 func TestUserDataHeader(t *testing.T) {
@@ -107,7 +107,7 @@ func TestUserDataHeader(t *testing.T) {
 			u = append(u, NewIEConcatMessage(2, 1, 12))
 		}
 
-		require.LessOrEqual(t, u.UDHL(), 256) // UDHL must not exceed 256 ( including UDHL byte )
+		require.LessOrEqual(t, u.EncodedLen(), 256) // UDHL must not exceed 256 ( including UDHL byte )
 
 		_, err := u.MarshalBinary()
 		require.Error(t, err)

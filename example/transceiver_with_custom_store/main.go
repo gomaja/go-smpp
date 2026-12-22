@@ -24,11 +24,7 @@ func main() {
 		SystemType: "",
 	}
 
-	store, err := NewCustomStore()
-	if err != nil {
-		log.Print(err)
-		return
-	}
+	store := NewCustomStore()
 	trans, err := gosmpp.NewSession(
 		gosmpp.TRXConnector(gosmpp.NonTLSDialer, auth),
 		gosmpp.Settings{
@@ -64,7 +60,7 @@ func main() {
 			},
 		},
 		5*time.Second,
-		gosmpp.WithRequestStore(&store),
+		gosmpp.WithRequestStore(store),
 	)
 	if err != nil {
 		log.Print(err)

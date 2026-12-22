@@ -2,17 +2,13 @@ package pdu
 
 import (
 	"bytes"
-	stderrors "errors"
 	"fmt"
-	"sync/atomic"
 
 	"github.com/gomaja/go-smpp/data"
 	"github.com/gomaja/go-smpp/errors"
 	"github.com/gomaja/go-sms/encoding/gsm7"
 	"github.com/gomaja/go-sms/encoding/tpdu"
 )
-
-var ref = uint32(0)
 
 // ShortMessage message.
 type ShortMessage struct {
@@ -64,7 +60,7 @@ func NewLongMessageWithEncoding(message string, enc data.Encoding) (s []*ShortMe
 			return nil, err
 		}
 	}
-	return sm.split()
+	return sm.Split()
 }
 
 // SetMessageWithEncoding sets message with encoding.
@@ -130,7 +126,7 @@ func (c *ShortMessage) headerLength() int {
 	if c.ignoredUDH != nil {
 		return len(c.ignoredUDH)
 	}
-	return c.udHeader.UDHL()
+	return c.udHeader.EncodedLen()
 }
 
 func (c *ShortMessage) validatePayload(payload []byte) error {
@@ -144,7 +140,7 @@ func (c *ShortMessage) validatePayload(payload []byte) error {
 	return nil
 }
 
-// SetUDH sets the user data header after validating the complete encoded field.
+// SetUDH copies the user data header after validating the complete encoded field.
 func (c *ShortMessage) SetUDH(udh UDH) error {
 	// Preserve the selected sender tables when callers replace other IEs.
 	// An empty/raw message may stage a header before selecting its text codec.
@@ -161,7 +157,7 @@ func (c *ShortMessage) SetUDH(udh UDH) error {
 		enc = data.DefaultGSM7()
 	}
 	payload := c.messageData
-	if packedGSMAlphabet(enc) && packedFillBits(c.headerLength()) != packedFillBits(udh.UDHL()) {
+	if packedGSMAlphabet(enc) && packedFillBits(c.headerLength()) != packedFillBits(udh.EncodedLen()) {
 		// Raw packed data has no septet count. Changing its alignment must
 		// not turn padding into an extra character; use verified source text.
 		original, err := encodeTextWithHeaderLength(c.message, enc, c.headerLength())
@@ -176,7 +172,7 @@ func (c *ShortMessage) SetUDH(udh UDH) error {
 	if _, err := encodedMessageLength(payload, udh); err != nil {
 		return err
 	}
-	c.udHeader, c.messageData, c.ignoredUDH = udh, payload, nil
+	c.udHeader, c.messageData, c.ignoredUDH = udh.clone(), payload, nil
 	return nil
 }
 
@@ -309,11 +305,10 @@ func (c *ShortMessage) payloadLimit() int {
 	if enc == nil {
 		enc = data.DefaultGSM7()
 	}
-	header, err := c.headerBytes()
-	if err != nil {
+	headerLength := c.headerLength()
+	if headerLength < 0 {
 		return -1
 	}
-	headerLength := len(header)
 	// A custom codec without segmentation defines its own representation.
 	// Construct one complete field within SMPP v3.4 §§5.2.21–22's 254 octets.
 	if _, ok := enc.(*data.CustomEncoding); ok && !binaryAlphabet(enc) {
@@ -333,212 +328,6 @@ func (c *ShortMessage) payloadLimit() int {
 		return -1
 	}
 	return limit
-}
-
-// Split splits text or raw data within the user-data capacity of TS 23.040
-// §§9.2.3.24.1, 9.2.3.24.8. A message that fits is returned as the receiver
-// itself, resolving a nil encoding to data.DefaultGSM7(). Otherwise the receiver
-// is unchanged, and each part starts with a new concatenation IE followed by
-// the other staged IEs in order. The reference is 16-bit if the last staged
-// concatenation IE was 16-bit, and 8-bit otherwise.
-func (c *ShortMessage) Split() ([]*ShortMessage, error) {
-	return c.split()
-}
-
-// split splits one short message into multiple short messages with UDH according
-// to 3GPP TS 23.040 section 9.2.3.24.1.
-//
-// A message that fits its encoded budget is returned in place. Returned parts
-// resolve a nil encoding to data.DefaultGSM7(), retaining its data_coding.
-func (c *ShortMessage) split() ([]*ShortMessage, error) {
-	encoding := c.enc
-	if encoding == nil {
-		encoding = data.DefaultGSM7()
-	}
-	payload := c.messageData
-	if payload == nil && c.message != "" {
-		var err error
-		payload, err = encodeTextWithUDH(c.message, encoding, c.udHeader)
-		if err != nil {
-			return nil, err
-		}
-	}
-	_, err := c.udHeader.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	// TS 23.038 §6.1.2.1 and TS 23.040 §9.2.3.24: unpacked
-	// SMPP GSM carries one septet per octet; packed GSM uses octet budgets.
-	limit := c.payloadLimit()
-	if limit >= 0 && len(payload) <= limit {
-		c.messageData, c.enc = payload, encoding
-		return []*ShortMessage{c}, nil
-	}
-	// Replace old concatenation metadata, preserving its reference width and
-	// every other IE (TS 23.040 sections 9.2.3.24.1 and 9.2.3.24.8).
-	var udh UDH
-	wideReference := false
-	for _, ie := range c.udHeader {
-		if ie.ID != data.UDH_CONCAT_MSG_8_BIT_REF && ie.ID != data.UDH_CONCAT_MSG_16_BIT_REF {
-			udh = append(udh, ie)
-		} else {
-			wideReference = ie.ID == data.UDH_CONCAT_MSG_16_BIT_REF
-		}
-	}
-	concatIE := NewIEConcatMessage(1, 1, 0)
-	if wideReference {
-		concatIE = NewIEConcatMessage16Bit(1, 1, 0)
-	}
-	udh = append(UDH{concatIE}, udh...)
-	header, err := udh.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	alpha := tpdu.Alpha8Bit
-	if unpackedGSMAlphabet(encoding) {
-		alpha = tpdu.Alpha7Bit
-	}
-	limit, err = tpdu.UserDataCapacity(alpha, len(header))
-	if err != nil || limit <= 0 {
-		return nil, errors.ErrUDHTooLong
-	}
-	var segments [][]byte
-	var segmentText []string
-	if c.udHeader.hasNationalLanguage() && (unpackedGSMAlphabet(encoding) || packedGSMAlphabet(encoding)) {
-		septets := payload
-		if packedGSMAlphabet(encoding) {
-			original, encodeErr := encodeTextWithHeaderLength(c.message, encoding, c.headerLength())
-			matchingHeader, headerErr := nationalLanguageHeader(encoding, c.udHeader)
-			if encodeErr == nil && headerErr == nil && len(matchingHeader) == len(c.udHeader) && bytes.Equal(original, payload) {
-				// Verified source text supplies an exact count, including a
-				// terminal CR whose packed representation contains another CR.
-				codec, codecErr := unpackedGSMCodec(encoding)
-				if codecErr != nil {
-					return nil, codecErr
-				}
-				septets, err = codec.Encode(c.message)
-			} else {
-				if packedCountAmbiguous(payload, packedFillBits(c.headerLength())) {
-					return nil, fmt.Errorf("resegmenting ambiguous packed data requires the original text or a septet count")
-				}
-				septets = gsm7.Unpack7BitCR(payload, packedFillBits(c.headerLength()))
-			}
-			if err != nil {
-				return nil, err
-			}
-			limit, err = tpdu.UserDataCapacity(tpdu.Alpha7Bit, len(header))
-			if err != nil {
-				return nil, errors.ErrUDHTooLong
-			}
-			segments, err = splitPackedSeptets(septets, limit, len(header))
-			for i, part := range segments {
-				segments[i], err = gsm7.Pack7BitCR(part, packedFillBits(len(header)))
-				if err != nil {
-					return nil, err
-				}
-			}
-		} else {
-			// Retain the dangling-ESC error before the raw splitter, which
-			// accepts a final introducer structurally (TS 23.038 §6.2.1.1).
-			if endsWithGSMEscape(septets) {
-				return nil, fmt.Errorf("split limit cannot fit a GSM character")
-			}
-			// Raw NLI data may belong to the caller. The chunks may share
-			// this copy, but must remain independent of the supplied buffer.
-			segments, err = tpdu.SplitUserData(bytes.Clone(septets), tpdu.Alpha7Bit, limit)
-			if stderrors.Is(err, tpdu.ErrOverlength) {
-				err = fmt.Errorf("split limit cannot fit a GSM character")
-			}
-		}
-		if err != nil {
-			return nil, err
-		}
-	} else if splitter, ok := encoding.(data.Splitter); ok && !binaryAlphabet(encoding) {
-		text := c.message
-		if c.messageData != nil {
-			if packedGSMAlphabet(encoding) && packedCountAmbiguous(payload, packedFillBits(c.headerLength())) {
-				original, encodeErr := encodeTextWithHeaderLength(c.message, encoding, c.headerLength())
-				if encodeErr != nil || !bytes.Equal(original, payload) {
-					return nil, fmt.Errorf("resegmenting ambiguous packed data requires the original text or a septet count")
-				}
-			}
-			text, err = c.GetMessageWithEncoding(encoding)
-			if err != nil {
-				return nil, err
-			}
-			roundTrip, err := encodeTextWithHeaderLength(text, encoding, c.headerLength())
-			if err != nil || !bytes.Equal(roundTrip, payload) {
-				return nil, fmt.Errorf("message cannot be resegmented without changing encoded content")
-			}
-		}
-		var alphabet data.Encoding
-		if packedGSMAlphabet(encoding) {
-			// Split unpacked septets, then apply each segment's UDH alignment
-			// (TS 23.040 §9.2.3.24). The alphabet need not be a Splitter.
-			alphabet, err = unpackedGSMCodec(encoding)
-			if err != nil {
-				return nil, err
-			}
-			limit, err = tpdu.UserDataCapacity(tpdu.Alpha7Bit, len(header))
-			if err != nil {
-				return nil, errors.ErrUDHTooLong
-			}
-			septets, encodeErr := alphabet.Encode(text)
-			if encodeErr != nil {
-				return nil, encodeErr
-			}
-			segments, err = splitPackedSeptets(septets, limit, len(header))
-		} else {
-			segments, err = splitter.EncodeSplit(text, uint(limit))
-		}
-		if err != nil {
-			return nil, err
-		}
-		if packedGSMAlphabet(encoding) {
-			for i, segment := range segments {
-				text, err := alphabet.Decode(segment)
-				if err != nil {
-					return nil, err
-				}
-				segmentText = append(segmentText, text)
-				segments[i], err = encodeTextWithUDH(text, encoding, udh)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-	} else {
-		if !binaryAlphabet(encoding) {
-			return nil, fmt.Errorf("encoding 0x%02x does not support text segmentation", encoding.DataCoding())
-		}
-		// SplitUserData shares its input; detach caller-supplied binary data.
-		segments, err = tpdu.SplitUserData(bytes.Clone(payload), tpdu.Alpha8Bit, limit)
-		if err != nil {
-			return nil, err
-		}
-	}
-	// TS 23.040 §9.2.3.24.1: count and part number are one octet, 1..255.
-	if len(segments) > 255 {
-		return nil, fmt.Errorf("message requires %d segments, maximum is 255", len(segments))
-	}
-	reference := uint16(getRefNum())
-	result := make([]*ShortMessage, 0, len(segments))
-	for i, segment := range segments {
-		partUDH := make(UDH, len(udh))
-		for j, ie := range udh {
-			partUDH[j] = InfoElement{ID: ie.ID, Data: append([]byte(nil), ie.Data...)}
-		}
-		partUDH[0] = NewIEConcatMessage(byte(len(segments)), byte(i+1), byte(reference))
-		if wideReference {
-			partUDH[0] = NewIEConcatMessage16Bit(byte(len(segments)), byte(i+1), reference)
-		}
-		part := &ShortMessage{enc: encoding, SmDefaultMsgID: c.SmDefaultMsgID, messageData: segment, udHeader: partUDH}
-		if len(segmentText) > 0 {
-			part.message = segmentText[i]
-		}
-		result = append(result, part)
-	}
-	return result, nil
 }
 
 // Marshal encodes the message with data_coding. Errors also appear in b.Err().
@@ -625,10 +414,6 @@ func (c *ShortMessage) Encoding() data.Encoding {
 	return c.enc
 }
 
-func getRefNum() uint32 {
-	return atomic.AddUint32(&ref, 1)
-}
-
 // FromDataCoding resolves TS 23.038 §4 alphabet bits. An explicitly supplied
 // custom codec, particularly SMSC-default coding 0, retains its own alphabet.
 func unpackedGSMAlphabet(enc data.Encoding) bool {
@@ -642,37 +427,6 @@ func binaryAlphabet(enc data.Encoding) bool {
 		return ok && binaryAlphabet(base)
 	}
 	return enc == data.BINARY8BIT1 || enc == data.BINARY8BIT2
-}
-
-// SMPP carries no septet count, so TS 23.038 §6.1.2.3.1's CR rule decides
-// boundaries locally. Keep ESC pairs together and require inferred decoding
-// to preserve the original septets (§6.2.1.1). go-sms owns packing itself.
-func splitPackedSeptets(septets []byte, limit, headerLength int) ([][]byte, error) {
-	octetLimit, err := tpdu.UserDataCapacity(tpdu.Alpha8Bit, headerLength)
-	if err != nil {
-		return nil, errors.ErrUDHTooLong
-	}
-	fill := packedFillBits(headerLength)
-	unambiguous := func(src []byte) bool {
-		packed, err := gsm7.Pack7BitCR(src, fill)
-		return err == nil && len(packed) <= octetLimit && bytes.Equal(gsm7.Unpack7BitCR(packed, fill), src)
-	}
-	var parts [][]byte
-	for start := 0; start < len(septets); {
-		end := min(start+limit, len(septets))
-		for end > start {
-			if !endsWithGSMEscape(septets[start:end]) && unambiguous(septets[start:end]) && (len(septets)-end > limit || unambiguous(septets[end:])) {
-				break
-			}
-			end--
-		}
-		if end == start {
-			return nil, fmt.Errorf("packed text cannot be segmented unambiguously without a septet count")
-		}
-		parts = append(parts, append([]byte(nil), septets[start:end]...))
-		start = end
-	}
-	return parts, nil
 }
 
 func packedCountAmbiguous(src []byte, fill int) bool {
@@ -702,7 +456,7 @@ func packedGSMAlphabet(enc data.Encoding) bool {
 	return gsm && opts.Packed
 }
 
-func supportsTextSegmentation(codec data.EncDec) bool {
+func baseCodec(codec data.EncDec) data.EncDec {
 	for {
 		custom, ok := codec.(*data.CustomEncoding)
 		if !ok {
@@ -710,6 +464,10 @@ func supportsTextSegmentation(codec data.EncDec) bool {
 		}
 		codec = custom.BaseEncoding()
 	}
-	_, ok := codec.(data.Splitter)
+	return codec
+}
+
+func supportsTextSegmentation(codec data.EncDec) bool {
+	_, ok := baseCodec(codec).(data.Splitter)
 	return ok
 }

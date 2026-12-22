@@ -11,7 +11,7 @@ import (
 func TestReceivedPackedCRPolicy(t *testing.T) {
 	// TS 23.038 §6.1.2.3.1 removes only a whole final CR padding septet.
 	for _, header := range []UDH{nil, {{ID: 0x25, Data: []byte{1}}}} {
-		fill := packedFillBits(header.UDHL())
+		fill := packedFillBits(header.EncodedLen())
 		// Make the last character end on an octet boundary for every header.
 		n := 8
 		for (fill+7*n)%8 != 0 {

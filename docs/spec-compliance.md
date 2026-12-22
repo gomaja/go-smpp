@@ -2,60 +2,42 @@
 
 ## Authorities
 
-The API implements SMPP v3.4 PDU and session behavior. The authorities below
-were checked on 2026-10-11. ETSI V19.0.0 and 3GPP V20.0.0 were checked for TS
-23.038 and TS 23.040: TS 23.040 §§9.2.3.24–9.2.3.24.8 are unchanged, while TS
-23.038 §4 and §6.2.1.1 contain only editorial changes, with no normative change
-from V19.0.0.
+The API implements SMPP v3.4 Issue 1.2. The **2026-12-22** segmentation
+baseline was checked against the 3GPP archive directories and published ETSI
+texts: TS 23.040 V20.1.0 (`23040-k10.zip`), TS 23.038 V20.0.0 (`23038-k00.zip`)
+and TS 31.115 V19.0.0 (`31115-j00.zip`).
 
-| Authority | Document / version checked | Source |
+| Authority | Document / baseline | Source |
 | --- | --- | --- |
 | SMS Forum | v3.4 Issue 1.2, 1999-10-12, incorporating SMPPV3.4-05Oct99-01 | [Specification](https://smpp.org/SMPP_v3_4_Issue1_2.pdf) |
 | SMS Forum | v5, 2003-02-19 | [Specification](https://smpp.org/SMPP_v5.pdf) |
 | 3GPP / ETSI | TS 23.038: ETSI V19.0.0; 3GPP V20.0.0 (2026-06) | [ETSI V19](https://www.etsi.org/deliver/etsi_ts/123000_123099/123038/19.00.00_60/ts_123038v190000p.pdf), [23038-k00.zip](https://www.3gpp.org/ftp/Specs/archive/23_series/23.038/23038-k00.zip) |
-| 3GPP / ETSI | TS 23.040: ETSI V19.0.0; 3GPP V20.0.0 (archive published 2026-09-22) | [ETSI V19](https://www.etsi.org/deliver/etsi_ts/123000_123099/123040/19.00.00_60/ts_123040v190000p.pdf), [23040-j00.zip](https://www.3gpp.org/ftp/Specs/archive/23_series/23.040/23040-j00.zip), [23040-k00.zip](https://www.3gpp.org/ftp/Specs/archive/23_series/23.040/23040-k00.zip) |
+| 3GPP / ETSI | TS 23.040: ETSI V19.0.0; 3GPP V20.1.0 | [ETSI V19](https://www.etsi.org/deliver/etsi_ts/123000_123099/123040/19.00.00_60/ts_123040v190000p.pdf), [23040-j00.zip](https://www.3gpp.org/ftp/Specs/archive/23_series/23.040/23040-j00.zip), [23040-k10.zip](https://www.3gpp.org/ftp/Specs/archive/23_series/23.040/23040-k10.zip) |
+| 3GPP / ETSI | TS 31.115 V19.0.0 | [ETSI V19](https://www.etsi.org/deliver/etsi_ts/131100_131199/131115/19.00.00_60/ts_131115v190000p.pdf), [correction register](https://portal.3gpp.org/ChangeRequests.aspx?q=1&specnumber=31.115) |
 | 3GPP | TS 23.041 archive | [23041-k00.zip](https://www.3gpp.org/ftp/Specs/archive/23_series/23.041/23041-k00.zip) |
 | Unicode | Official ISO-8859 mapping tables | [8859-1.TXT](https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-1.TXT), [8859-5.TXT](https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-5.TXT), [8859-8.TXT](https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-8.TXT) |
 | ITU-T | Numbering and network identification | [E.164](https://www.itu.int/rec/T-REC-E.164), [E.212](https://www.itu.int/rec/T-REC-E.212) |
 
-The coding authorities were rechecked on **2026-10-15**. The current 3GPP
-portals still list TS 23.038 V20.0.0 and TS 23.040 V20.0.0, and the sources
-linked above were unchanged. The [23.038 correction
-register](https://portal.3gpp.org/ChangeRequests.aspx?q=1&specnumber=23.038) and
-[23.040 correction
-register](https://portal.3gpp.org/ChangeRequests.aspx?q=1&specnumber=23.040) showed
-no newer approved replacement affecting this coding work. Approved 23.038
-CR 0243 (CBS language indication, §5) and 23.040 CR 0169 revision 3
-(emergency-SMS routing) are incorporated in V20. Unapproved proposals are not
-applied as corrections. The SMPP v3.4 Issue 1.2 source was unchanged.
-
-National-language behavior was also rechecked against the current V20 sources
-on **2026-10-15**: TS 23.038 §§6.2.1.2, 6.2.1.2.4–5 and Annex A, and TS 23.040
-§§9.2.3.24.15–16. No newer approved correction affecting these clauses was
-found. Table 6.2.1.2.4.1 assigns identifiers 1–13; zero and 14–255 are reserved.
+The [23.038 correction register](https://portal.3gpp.org/ChangeRequests.aspx?q=1&specnumber=23.038)
+and [23.040 correction register](https://portal.3gpp.org/ChangeRequests.aspx?q=1&specnumber=23.040)
+track amendments. The national-language assignments follow TS 23.038
+§§6.2.1.2.4–5 and Annex A, and TS 23.040 §§9.2.3.24.15–16.
+Table 6.2.1.2.4.1 assigns identifiers 1–13; zero and 14–255 are reserved.
 Annex A.2 has thirteen single-shift tables; Annex A.3 has twelve locking-shift
 tables because Spanish A.3.2 is void.
 
-UTF-8 validation follows RFC 3629 §3; UTF-16 conversion follows RFC 2781
-§§2.1–2.2 and the fixed UTF-16BE form in §3.3. The RFC Editor records for
-[RFC 3629](https://www.rfc-editor.org/rfc/rfc3629.json) and
-[RFC 2781](https://www.rfc-editor.org/rfc/rfc2781.json) agree with their
-Datatracker records ([3629](https://datatracker.ietf.org/doc/rfc3629/),
-[2781](https://datatracker.ietf.org/doc/rfc2781/)): RFC 3629 is an Internet
-Standard; RFC 2781 is Informational. Neither has an incoming update or
-obsoletion, including an updating or obsoleting draft in the filtered
-Datatracker relationships. The errata searches for
-[3629](https://errata.rfc-editor.org/search/?rfc_number=3629&presentation=records)
-and [2781](https://errata.rfc-editor.org/search/?rfc_number=2781&presentation=records)
-returned no matching records. These encoding RFCs have no current sponsoring
-working group; the active mailmaint documents concern email-address syntax,
-not replacement UTF transformations.
-
-TS 23.038 and TS 23.040 were rechecked on **2026-10-26**, including the IE
-clauses cited below: both remain at V20.0.0, and the correction registers show
-no newer approved replacement affecting this work. RFC 3629 and RFC 2781 were
-rechecked the same day against both authorities and their errata searches,
-with the same status and no matching errata.
+UTF-8 validation follows RFC 3629 §3. UTF-16 conversion follows RFC 2781
+§§2.1–2.2 and the fixed UTF-16BE form in §3.3. On **2026-12-22**, the
+RFC Editor JSON records, IETF Datatracker document records, filtered
+Datatracker `obs,updates` relationship queries, and errata searches for
+[RFC 3629](https://www.rfc-editor.org/rfc/rfc3629.json)
+([Datatracker](https://datatracker.ietf.org/doc/rfc3629/),
+[errata](https://errata.rfc-editor.org/search/?rfc_number=3629&presentation=records))
+and [RFC 2781](https://www.rfc-editor.org/rfc/rfc2781.json)
+([Datatracker](https://datatracker.ietf.org/doc/rfc2781/),
+[errata](https://errata.rfc-editor.org/search/?rfc_number=2781&presentation=records))
+all agreed: RFC 3629 is an Internet Standard, RFC 2781 is Informational, and
+both have **0 errata, 0 incoming obsoletions and 0 updates**.
 
 No IETF RFC governs SMPP binary PDUs or bind/session behavior. The [RFC Editor
 index](https://www.rfc-editor.org/rfc-index.xml) and [Datatracker SMPP document
@@ -670,19 +652,19 @@ removal through `OnError`; caller PDUs retain their fields.
 ### UDH and concatenation
 
 Complete-header parsing and marshalling delegate to go-sms's
-`tpdu.UserDataHeader` under TS 23.040 V20.0.0 §9.2.3.24. The public `pdu.UDH`
+`tpdu.UserDataHeader` under TS 23.040 V20.1.0 §9.2.3.24. The public `pdu.UDH`
 and `pdu.InfoElement` types, constructors and first-occurrence pointer lookup
-remain in go-smpp. Its `UDHL()` convention includes the length octet: zero
-without IEs, -1 for a body above 255 octets, otherwise body length plus one.
-Nil and empty headers are omitted on send; over-long headers retain the
-existing error.
+remain in go-smpp. `UDH.EncodedLen()` counts the length octet, returns
+zero for an absent header and -1 for overflow. `UDH.WireUDHL()` excludes
+that octet and returns false for an absent or unrepresentable header.
+`SetUDH` copies the IE slice and each data slice before storing them.
 
-The [publication archive](https://www.3gpp.org/ftp/Specs/archive/23_series/23.040/)
-and [specification record](https://portal.3gpp.org/desktopmodules/Specifications/SpecificationDetails.aspx?specificationId=747)
-were rechecked on **2026-10-16** for this delegation. Both still identify
-V20.0.0 as current. The [correction register](https://portal.3gpp.org/ChangeRequests.aspx?specnumber=23.040&q=1)
-showed no newer approved correction to §9.2.3.24; proposals without approval
-were not applied.
+`SubmitSM`, `DeliverSM` and `SubmitMulti` preserve caller flags and add UDHI
+on the wire whenever the message holds parsed or ignored header bytes
+(SMPP v3.4 §5.2.12). Marshal leaves `EsmClass` and `CommandLength` unchanged.
+Forwarding preserves a representable 255-octet field and bounded ignored
+headers. Splitting requires an explicit `SetUDH` to clear or replace an
+ignored header.
 
 The strict `UDH.UnmarshalBinary` facade succeeds only for a nonempty,
 well-formed header. Empty (`00`) and ignored headers return an error, consume
@@ -723,8 +705,9 @@ go-sms's `tpdu.InformationElement.ConcatInfo`, which returns an error for the
 wrong length and does not check the ranges; `tpdu.ConcatInfo.Valid` applies
 the range rules above. The receive examples use the same result, including its
 reference width, for reassembly, and apply `Valid` to SAR TLVs, which carry a
-16-bit reference (SMPP v3.4 §§5.3.2.22–24). Splitting still strips all caller concatenation IEs before
-creating new metadata; it does not interpret them as received information.
+16-bit reference (SMPP v3.4 §§5.3.2.22–24). Reassembly tracks 8-bit UDH,
+16-bit UDH and SAR independently. Conflicting duplicate payloads invalidate
+the assembly. At capacity, new fragments are dropped without completion.
 
 For other IE values, convert `pdu.InfoElement` to
 `tpdu.InformationElement{ID: ie.ID, Data: ie.Data}` and use go-sms's typed
@@ -737,8 +720,8 @@ complete header for SMPP framing and forwarding.
 
 `SetLongMessageDataWithEncoding` stages raw octets without the 254-octet
 `short_message` limit (SMPP v3.4 §§5.2.21–22); stage any UDH with `SetUDH`
-first, then use `ShortMessage.Split` or `SubmitSM.Split` before sending.
-Both use the existing encoding budgets and concatenation policy below
+first, then use `ShortMessage.Split`, `SubmitSM.Split` or `DeliverSM.Split` before sending.
+All three use the existing encoding budgets and concatenation policy below
 (TS 23.040 §§9.2.3.24.1, 9.2.3.24.8).
 
 `tpdu.UserDataCapacity` owns SMS capacity arithmetic using the actual complete
@@ -750,11 +733,24 @@ with the selected codec first, preserving conversion and strict-UCS2 errors;
 the octet alphabet selects only boundary arithmetic for single-octet codecs
 (TS 23.040 §§9.2.3.24.1, 9.2.3.24.8; TS 23.038 §§6.2.1.1, 6.2.3).
 
-The [23.038 archive](https://www.3gpp.org/ftp/Specs/archive/23_series/23.038/),
-[specification record](https://portal.3gpp.org/desktopmodules/Specifications/SpecificationDetails.aspx?specificationId=745)
-and [correction register](https://portal.3gpp.org/ChangeRequests.aspx?q=1&specnumber=23.038)
-were also rechecked on **2026-10-16**: V20.0.0 remains current, with no newer
-approved correction affecting these clauses.
+TS 23.040 §9.2.3.24.7 and TS 31.115 §§4.1–4.5 place Toolkit Security
+Header IEs (`0x70`–`0x7f`) only in the first segment after the concatenation
+IE. Other staged IEs retain their order. Secured SMS-PP uses binary data.
+The first-only IE rule also applies when segmenting other alphabets.
+`ParseToolkitResponseUserData` delegates to `tpdu.ParseUserDataAssumingHeader`
+only when the caller expects a UICC Response Packet despite missing UDHI
+(TS 31.115 §4.1). It does not interpret the packet.
+
+| Binary payload with `70 00` | First part | Each continuation | Maximum for 255 parts |
+| --- | ---: | ---: | ---: |
+| 8-bit reference | 132 | 134 | 34,168 |
+| 16-bit reference | 131 | 133 | 33,913 |
+
+The first and continuation layouts have independent capacities and GSM7
+fill bits. Packed suffix lookahead uses the continuation layout. Until
+[go-sms issue 51](https://github.com/gomaja/go-sms/issues/51) is resolved,
+a local first-boundary check keeps ESC sequences and UTF-16 pairs together
+and delegates ordinary continuation splitting to `tpdu.SplitUserData`.
 
 GSM-alphabet encodings use escape-safe septet budgets. An unpacked GSM7 part
 holds `160 - ceil(headerOctets * 8 / 7)` septets; extension characters consume
@@ -795,12 +791,21 @@ A caller-supplied custom codec without a splitter constructs at most 254 octets
 including UDH (SMPP v3.4 §§5.2.21–22); longer text returns an error. Parsed
 255-octet fields re-marshal byte-identically.
 
-Splitting replaces UDH concatenation references, counts and part numbers while
-retaining the reference width selected by the last caller-supplied
-concatenation IE. Thus a 16-bit IE staged through `SetUDH` remains 16-bit in
-generated parts (TS 23.040 §§9.2.3.24.1, 9.2.3.24.8). It retains other caller IEs,
-including the NLI IEs on every part, and drops stale SAR TLVs. `SubmitSM.Split`
-assigns fresh sequence numbers to generated parts and preserves unrelated TLVs.
+`ShouldSplit` reports size alone. `ShortMessage.PlanSegments` returns the
+exact count and budgets without consuming a reference. `Split` uses zero-value
+`SplitOptions`. `SplitWithOptions` accepts `ReferenceWidthAuto` (last staged
+concatenation width, otherwise 8 bits), `ReferenceWidth8Bit` or
+`ReferenceWidth16Bit`. A supplied `ReferenceAllocator` replaces the atomic
+counter. Each rebuilt message draws one reference after successful planning.
+
+`DeliverSM.Split` rejects non-user message types (`EsmClass & 0x3c != 0`,
+SMPP v3.4 §5.2.12). Both PDU splitters assign fresh sequence numbers, drop
+stale SAR tags and copy unrelated TLVs in order. `PayloadPolicy` defaults
+to `PayloadReject` when generating `short_message` parts with a `message_payload`
+TLV present. This includes a single fitting part with both payload forms.
+A payload-only PDU passes through unchanged. `PayloadStrip` removes every
+such TLV from generated PDUs
+(SMPP v3.4 §§4.4.1, 4.6.1, 5.3.2.32). Port and NLI IEs remain on every part.
 Uncompressed octet codings use 140 octets minus header size; construction also
 checks SMPP's octet-length field (v3.4 §§5.2.21–22).
 
@@ -861,7 +866,7 @@ effective default before selecting NLI IEs. Raw setters retain nil in
 stored encoding. `Split()` resolves nil on every returned message to the
 effective codec, retaining its data_coding as before.
 Thus an ASCII default gives split results coding 1. A message that fits resolves
-the source in place. A rebuilt result leaves the source unchanged, including
+the source in place unless a conflicting TLV must be removed. A rebuilt result leaves the source unchanged, including
 one part produced by replacing several staged concatenation IEs;
 `SubmitSM.Split` gives it a new PDU with a fresh sequence number, UDHI set and
 SAR TLVs removed (TS 23.040 §§9.2.3.24.1, 9.2.3.24.8).
@@ -885,7 +890,7 @@ framing remain in go-smpp; complete-header parsing and marshalling use go-sms
 Multipart packed segmentation may now end a segment on a zero septet because
 the CR receive rule retains it (TS 23.038 §6.1.2.3.1). Part counts and segment
 bytes can therefore differ from the previous boundary policy: 300 `@` with
-caller UDH `02 70 00` now produces two 150-septet parts instead of three parts
+caller UDH `02 80 00` now produces two 150-septet parts instead of three parts
 of 149/149/2 septets. Single-message encodings remain unchanged; byte identity
 for a fixed text/header encoding does not imply identical multipart output.
 
@@ -979,7 +984,7 @@ Matching caller NLI IEs and unrelated IEs are retained. Conflicting selectors,
 zero-valued manual NLI IEs, or a manual NLI with the wrong data length fail
 atomically. `SetUDH` also preserves a configured selection when replacing
 other IEs. The submit_sm, deliver_sm and submit_multi marshalers set wire UDHI
-when the header contains NLI IEs (TS 23.040 §§9.2.3.24.15–16).
+for every UDH, including NLI IEs (TS 23.040 §§9.2.3.24.15–16).
 
 The manual constructors
 `pdu.NewIENationalLanguageSingleShift(int) (pdu.InfoElement, error)` and

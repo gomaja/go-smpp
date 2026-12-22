@@ -33,8 +33,19 @@ func validate(t *testing.T, p PDU, hexValue string, expectCommandID data.Command
 }
 
 func expectAfterParse(t *testing.T, b *ByteBuffer, expect PDU, expectCommandID data.CommandIDType) {
+	wireLength := b.Len()
 	c, err := Parse(b)
 	require.Nil(t, err)
+	require.EqualValues(t, wireLength, c.GetHeader().CommandLength)
+	// These encoders derive CommandLength on a private header.
+	switch v := c.(type) {
+	case *SubmitSM:
+		v.CommandLength = expect.GetHeader().CommandLength
+	case *DeliverSM:
+		v.CommandLength = expect.GetHeader().CommandLength
+	case *SubmitMulti:
+		v.CommandLength = expect.GetHeader().CommandLength
+	}
 	require.Equal(t, expect, c)
 	require.EqualValues(t, expectCommandID, c.GetHeader().CommandID)
 	require.Zero(t, b.Len())

@@ -43,12 +43,6 @@ func NewSubmitSM() PDU {
 	return c
 }
 
-// ShouldSplit check if this the user data of submitSM PDU
-func (c *SubmitSM) ShouldSplit() bool {
-	limit := c.Message.payloadLimit()
-	return limit < 0 || len(c.Message.messageData) > limit
-}
-
 // CanResponse implements PDU interface.
 func (c *SubmitSM) CanResponse() bool {
 	return true
@@ -59,84 +53,60 @@ func (c *SubmitSM) GetResponse() PDU {
 	return NewSubmitSMRespFromReq(c)
 }
 
-// Split splits a single long text or raw-data message into multiple SubmitSM PDUs.
-// Each have the TPUD within the GSM's User Data limit of 140 octet
-// If the message is short enough and doesn't need splitting,
-// Split() returns an array of length 1
-// Returned messages resolve a nil encoding to data.DefaultGSM7(), including
-// its data_coding. A fitting message returns the source PDU and resolves its
-// encoding in place. Rebuilt messages leave the source unchanged and receive
-// new PDUs with fresh sequence numbers, UDHI set and SAR TLVs removed, even
-// when replacing staged concatenation IEs produces only one part
-// (TS 23.040 §§9.2.3.24.1, 9.2.3.24.8).
-func (c *SubmitSM) Split() (multiSubSM []*SubmitSM, err error) {
-	multiSubSM = []*SubmitSM{}
+// ShouldSplit reports whether the message exceeds its single-part budget.
+func (c *SubmitSM) ShouldSplit() bool { return c.Message.ShouldSplit() }
 
-	multiMsg, err := c.Message.split()
+// Split uses the default SplitOptions.
+func (c *SubmitSM) Split() ([]*SubmitSM, error) { return c.SplitWithOptions(SplitOptions{}) }
+
+// SplitWithOptions returns the source when it fits and needs no TLV changes.
+// Rebuilt PDUs
+// have fresh sequence numbers, an independent UDH and no stale SAR tags.
+func (c *SubmitSM) SplitWithOptions(opts SplitOptions) ([]*SubmitSM, error) {
+	messages, err := c.splitMessages(&c.Message, opts)
 	if err != nil {
-		return
+		return nil, err
 	}
-	if len(multiMsg) == 1 && multiMsg[0] == &c.Message {
+	if len(messages) == 1 && messages[0] == &c.Message {
 		return []*SubmitSM{c}, nil
 	}
-
-	esmClass := c.EsmClass | data.SM_UDH_GSM // must set to indicate UDH
-
-	for _, msg := range multiMsg {
-		multiSubSM = append(multiSubSM, &SubmitSM{
-			base:                 c.baseForSplitPart(),
-			ServiceType:          c.ServiceType,
-			SourceAddr:           c.SourceAddr,
-			DestAddr:             c.DestAddr,
-			EsmClass:             esmClass,
-			ProtocolID:           c.ProtocolID,
-			PriorityFlag:         c.PriorityFlag,
-			ScheduleDeliveryTime: c.ScheduleDeliveryTime,
-			ValidityPeriod:       c.ValidityPeriod,
-			RegisteredDelivery:   c.RegisteredDelivery,
-			ReplaceIfPresentFlag: c.ReplaceIfPresentFlag,
-			Message:              *msg,
-		})
-	}
-	return
-}
-
-func (c *SubmitSM) baseForSplitPart() base {
-	b := newBase()
-	b.CommandID = c.CommandID
-	b.CommandStatus = c.CommandStatus
-	b.OptionalParameters = make([]Field, 0, len(c.OptionalParameters))
-	for _, field := range c.OptionalParameters {
-		// UDH carries the new concatenation metadata; do not retain stale SAR.
-		if field.Tag == TagSarMsgRefNum || field.Tag == TagSarTotalSegments || field.Tag == TagSarSegmentSeqnum {
-			continue
+	parts := make([]*SubmitSM, len(messages))
+	for i, msg := range messages {
+		part := *c
+		part.base = c.baseForSplitPart()
+		part.Message = *msg
+		if len(msg.udHeader) > 0 {
+			part.EsmClass |= data.SM_UDH_GSM
 		}
-		field.Data = append([]byte(nil), field.Data...)
-		b.OptionalParameters = append(b.OptionalParameters, field)
+		parts[i] = &part
 	}
-	return b
+	return parts, nil
 }
 
 // Marshal implements PDU interface.
 // SMPP v3.4 §4.4.1 Table 4-10: C-Octet maxima include NUL.
 func (c *SubmitSM) Marshal(b *ByteBuffer) {
-	c.base.marshal(b, func(b *ByteBuffer) {
+	// Keep the derived CommandLength local for concurrent Marshal calls.
+	frame := c.base
+	frame.marshal(b, func(b *ByteBuffer) {
 		b.Grow(len(c.ServiceType) + len(c.ScheduleDeliveryTime) + len(c.ValidityPeriod) + 10)
 
 		_ = b.WriteCString(c.ServiceType)
 		c.SourceAddr.Marshal(b)
 		c.DestAddr.Marshal(b)
-		if c.Message.udHeader.hasNationalLanguage() {
-			c.EsmClass |= data.SM_UDH_GSM
+		// SMPP v3.4 §5.2.12 and TS 23.040 §9.2.3.24.
+		esmClass := c.EsmClass
+		if len(c.Message.udHeader) > 0 || len(c.Message.ignoredUDH) > 0 {
+			esmClass |= data.SM_UDH_GSM
 		}
-		_ = b.WriteByte(c.EsmClass)
+		_ = b.WriteByte(esmClass)
 		_ = b.WriteByte(c.ProtocolID)
 		_ = b.WriteByte(c.PriorityFlag)
 		_ = b.WriteCString(c.ScheduleDeliveryTime)
 		_ = b.WriteCString(c.ValidityPeriod)
 		_ = b.WriteByte(c.RegisteredDelivery)
 		_ = b.WriteByte(c.ReplaceIfPresentFlag)
-		if err := c.Message.validateUDHI(c.EsmClass&data.SM_UDH_GSM != 0); err != nil {
+		if err := c.Message.validateUDHI(esmClass&data.SM_UDH_GSM != 0); err != nil {
 			b.setError(err)
 			return
 		}

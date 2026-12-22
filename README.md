@@ -53,7 +53,11 @@ Examples are part of the module: the gate builds, vets and tests them with
 
 Use `TXConnector`, `RXConnector` or `TRXConnector` with `NewSession`. Set
 `Auth.SMSC` to a reachable SMSC endpoint. Full programs are in
-[example/](example/).
+[example/](example/), including the [serialized request store](example/transceiver_with_custom_store/)
+and [request window with a custom submit_sm](example/transceiver_with_request_window_and_custom_submit_sm/).
+The receive examples keep 8-bit UDH, 16-bit UDH and SAR references separate.
+They discard conflicting duplicate assemblies and never deliver an incomplete
+message when the receiver is full.
 
 Use `NewSessionContext(ctx, connector, settings, rebindingInterval, opts...)`
 with the built-in connectors to abandon the initial dial and bind, for example
@@ -496,7 +500,7 @@ single-shift IE `0x24` and locking-shift IE `0x25` for the selected nonzero
 identifiers, retaining caller-supplied IEs. Existing matching NLI IEs are kept;
 a conflicting or malformed manual NLI IE makes the setter fail without
 replacing the message. The submit_sm, deliver_sm and submit_multi marshalers
-set wire UDHI when NLI IEs are present (TS 23.040 §§9.2.3.24.15–16).
+set wire UDHI for any header, including NLI IEs (TS 23.040 §§9.2.3.24.15–16).
 
 Selector zero means the default table and omits that IE. NLI identifiers 1–13
 provide thirteen single-shift tables and twelve locking-shift tables; Spanish
@@ -810,8 +814,17 @@ binds; older peers do not receive that TLV.
 Complete UDH parsing and marshalling use go-sms's `tpdu.UserDataHeader`
 (TS 23.040 §9.2.3.24). The `pdu.UDH` and `pdu.InfoElement` API, constructors,
 first-occurrence pointer lookup and concatenation lookup remain available.
-`UDHL()` includes the length octet, returns zero without IEs and returns -1
-when the body exceeds 255 octets. Empty headers are omitted on send.
+`UDH.EncodedLen()` includes the length octet, returns zero without IEs and
+returns -1 for overflow. `UDH.WireUDHL()` returns the length octet excluding
+itself and a boolean indicating whether that octet exists. For example,
+`02 70 00` has encoded length 3 and wire UDHL 2. `SetUDH` copies the slice
+and every IE's data. An empty staged header is omitted on send.
+
+The [2026-12-22 standards baseline](docs/spec-compliance.md#authorities)
+uses TS 23.040 V20.1.0, TS 23.038 V20.0.0 and TS 31.115 V19.0.0.
+The recorded RFC 3629 and RFC 2781 baseline has zero errata and zero
+incoming updates or obsoletions. The authority notes describe the limits
+of the latest recheck.
 
 The public `UDH.UnmarshalBinary` facade requires at least one well-formed IE;
 an empty or ignored header returns an error without changing the receiver.
@@ -850,12 +863,38 @@ TS 23.038 §§6.2.1.1, 6.2.3). The selected codec still converts text first.
 
 ### Long messages and splitting
 
-Use `SetLongMessageWithEnc` followed by `SubmitSM.Split`, or
-`NewLongMessageWithEncoding` for message parts. Submit each resulting PDU.
-Splitting assigns independent sequence numbers, preserves unrelated TLVs,
-replaces UDH concatenation metadata while retaining its 8-bit or 16-bit
-reference width, and drops stale SAR TLVs (TS 23.040 §§9.2.3.24.1, 9.2.3.24.8). `ShortMessage.IgnoredUDH` exposes a preserved header whose truncated
-final IE prevents parsing; its declared bytes are skipped before the payload.
+Stage a header first with `SetUDH`, then use `SetLongMessageWithEnc` for text
+or `SetLongMessageDataWithEncoding` for raw bytes. Call `SubmitSM.Split()` or
+`DeliverSM.Split()` and send each returned PDU. For message parts alone,
+use `ShortMessage.Split()` or `NewLongMessageWithEncoding`. Delivery receipts,
+acknowledgements, conversation aborts and intermediate notifications cannot
+be split (`EsmClass & 0x3c != 0`, SMPP v3.4 §5.2.12).
+
+`ShouldSplit()` checks size only. `Message.PlanSegments(opts)` checks the
+actual boundaries and reports `Count`, `ReferenceWidth`, `FirstCapacity` and
+`ContinuationCapacity` without consuming a reference. Capacities use septets
+for GSM7 and octets otherwise. Use the same `pdu.SplitOptions` with
+`SplitWithOptions(opts)` on the message or PDU.
+
+- `ReferenceWidthAuto` follows the last staged concatenation IE and defaults
+  to eight bits. Select `ReferenceWidth8Bit` or `ReferenceWidth16Bit` to override it.
+- `References` accepts a `ReferenceAllocator` with `Next(pdu.ReferenceWidth) uint16`.
+  The default atomic counter wraps at the selected width. Supply an allocator
+  to coordinate reference reuse across senders.
+- `PayloadPolicy` defaults to `PayloadReject`. Use `PayloadStrip` when converting
+  a staged payload to `short_message` parts. Rebuilt PDUs get fresh sequence
+  numbers, drop all SAR TLVs and preserve unrelated TLVs in wire order.
+
+For concatenated messages, the concatenation IE comes first. Toolkit Security
+Header IEs `0x70`–`0x7f` appear only in part one (TS 23.040 §9.2.3.24.7,
+TS 31.115 §§4.1–4.5). Ports and language selectors remain on each part.
+With `70 00`, an 8-bit reference leaves 132 then 134 binary octets, and a
+16-bit reference leaves 131 then 133. The local first-boundary adjustment
+tracks [go-sms issue 51](https://github.com/gomaja/go-sms/issues/51).
+For an expected UICC Response Packet with missing UDHI, pass binary TP-UD
+to `pdu.ParseToolkitResponseUserData` (TS 31.115 §4.1). Normal parsing never
+guesses whether a header is present.
+
 `data.CustomEncoding.BaseEncoding` exposes the underlying codec; `ShouldSplit`
 and `EncodeSplit` delegate to its splitter when available. GSM text uses
 escape-safe septet budgets reduced by the complete header; 160/153 applies to
@@ -867,11 +906,14 @@ also checks SMPP's octet-length field (v3.4 §§5.2.21–22).
 For raw data, optionally stage a UDH with `SetUDH` first, then call
 `SetLongMessageDataWithEncoding` and `SubmitSM.Split` or `ShortMessage.Split`.
 The long setter retains the supplied bytes without copying and accepts any
-encoding; split before sending (SMPP v3.4 §§5.2.21–22). When a message fits,
-`SubmitSM.Split` returns the source PDU and the marshalers set UDHI only for
-[NLI IEs](#sending-national-language-text), so set UDHI in `esm_class` when
-staging any other header; multipart parts set it (SMPP v3.4 §5.2.12). For
-example, 8-bit data with a 16-bit application port IE (TS 23.040 §9.2.3.24.4):
+encoding. Split before sending (SMPP v3.4 §§5.2.21–22). A fitting message
+returns the source unless the payload policy requires a new PDU. `SubmitSM`, `DeliverSM` and `SubmitMulti` derive the wire UDHI
+bit for every staged or preserved header without changing `EsmClass` or
+`CommandLength` on the source (SMPP v3.4 §5.2.12). Splitting an ignored
+header requires clearing or replacing it with `SetUDH` first.
+
+This example sends 8-bit data with a 16-bit application port IE
+(TS 23.040 §9.2.3.24.4).
 
 ```go
 package main
@@ -912,12 +954,14 @@ func main() {
 }
 ```
 
-When the data comes from a `message_payload` TLV, the caller removes that
-TLV: `short_message` and `message_payload` must not be used together (SMPP
-v3.4 §4.4.1 Table 4-10), and `Split` keeps unrelated TLVs, including
-`message_payload`. With UDHI set, the payload begins with the UDH (SMPP v3.4
-§5.2.12); parse it with `UDH.UnmarshalBinary`, stage it with `SetUDH`, and pass
-only the remaining data to `SetLongMessageDataWithEncoding`.
+SMPP v3.4 §§4.4.1, 4.6.1 and 5.3.2.32 prohibit sending both
+`short_message` and `message_payload`. When converting a TLV, stage its bytes
+explicitly. With UDHI set, parse the leading header with `UDH.UnmarshalBinary`,
+stage it with `SetUDH` and pass only the remaining bytes to the long setter.
+`PayloadStrip` removes every payload TLV from generated parts. A fitting
+`short_message` with a conflicting TLV also produces a new PDU under this
+policy. A payload-only PDU passes through unchanged. Neither policy reads
+the TLV contents or removes anything from the source.
 
 go-smpp retains concatenation width, position, count and reference allocation,
 custom splitter dispatch (including nested wrappers), and SMPP PDU assembly.
@@ -933,8 +977,8 @@ UCS2 within the unrounded octet budget. Multipart raw NLI GSM now rejects
 septets above `0x7f` rather than forwarding them (TS 23.038 §6.2.1).
 Dangling ESC, odd UCS2 and final high-surrogate errors remain unchanged when
 splitting is required. Newly built multipart segments are independent of the
-caller's supplied buffer. A message that fits is returned as the source and
-keeps the raw setter's buffer alias; callers needing ownership clone the input.
+caller's supplied buffer. When the fitting source is returned, it
+keeps the raw setter's buffer alias. Clone the input if you need ownership.
 
 ### data_coding
 
@@ -1026,8 +1070,7 @@ default codec advertises another coding. `GetMessageWithEncoding(nil)` decodes
 using the effective default without changing the stored encoding.
 `Split()` resolves nil on every returned part, including an unchanged single
 part, and retains the effective codec's data_coding. For example, an ASCII
-default gives split results coding 1. A message that fits updates the source in
-place. A rebuilt result leaves the source unchanged, even when replacing
+default gives split results coding 1. A fitting message resolves the encoding in place unless a TLV must be removed. A rebuilt result leaves the source unchanged, even when replacing
 several staged concatenation IEs produces one part; `SubmitSM.Split` returns
 a new PDU with a fresh sequence number, UDHI set and SAR TLVs removed
 (TS 23.040 §§9.2.3.24.1, 9.2.3.24.8).
@@ -1090,7 +1133,7 @@ implementations as follows. The contracts above describe the resulting behavior.
 | `GetMessageWithEncoding(nil)` uses the effective default. | Explicit nil decoding no longer panics and leaves the stored encoding unchanged. |
 | `FromDataCoding(0)` now uses the current `GSM7BIT` instead of the initial codec. | A packed replacement makes received data_coding 0 packed; a custom replacement supplies its alphabet. The received coding remains 0 even if the replacement advertises another value. Configure before concurrent use. |
 | Legacy packed PDU construction inherits the configured replacement's NLI tables; explicitly configured packed codecs keep their own alphabet during decoding and splitting. | Selected NLI IEs accompany every outgoing part. Received NLI IEs take precedence; a configured national-language codec without received NLI IEs uses the default tables (TS 23.038 §§6.2.1.2.4–5; TS 23.040 §§9.2.3.24.15–16). A custom unpacked alphabet need not implement `Splitter` when used by the legacy packed PDU path. Nil text encoding arguments resolve the effective default before table selection. Raw setters retain nil and marshal coding 0 until `Split()` resolves the returned messages' encodings. |
-| Multipart packed segmentation may end a segment on a zero septet, changing part counts and segment bytes. | Recalculate multipart estimates and wire expectations: 300 `@` with caller UDH `02 70 00` now splits into 150/150 septets rather than 149/149/2. Single-message encodings are unchanged; boundaries follow the CR receive rule (TS 23.038 §6.1.2.3.1). |
+| Multipart packed segmentation may end a segment on a zero septet, changing part counts and segment bytes. | Recalculate multipart estimates and wire expectations: 300 `@` with caller UDH `02 80 00` now splits into 150/150 septets rather than 149/149/2. Single-message encodings are unchanged; boundaries follow the CR receive rule (TS 23.038 §6.1.2.3.1). |
 | Splitting retains a caller-selected 16-bit concatenation reference width. | Account for the complete header size; generated references, counts and part numbers still replace the old values. |
 | `SubmitSM.Split` now returns a new PDU when replacing several staged concatenation IEs rebuilds a message into one part, instead of returning the unsplit source. | Use the returned PDU; it contains the rebuilt UDH, a fresh sequence number and UDHI, with SAR TLVs removed (TS 23.040 §§9.2.3.24.1, 9.2.3.24.8). |
 | `data.GSM7(packed bool)` and its public x/text streaming adapter are removed. | Use `data.GSM7BIT` / `data.GSM7BITPACKED` for complete SMPP messages, or `gsm7.Encode` / `gsm7.Decode` for unpacked septets. Buffer complete messages instead of relying on the removed streaming transformer. x/text remains for the non-GSM codecs. |

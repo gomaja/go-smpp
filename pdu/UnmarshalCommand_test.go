@@ -53,16 +53,18 @@ func TestUnmarshalRejectsCommandIDForDifferentConcreteType(t *testing.T) {
 				require.NoError(t, wire.Err())
 				following := decodeTestFrame(data.ENQUIRE_LINK, nil)
 				input := NewBuffer(append(append([]byte(nil), wire.Bytes()...), following...))
+				want := source.GetHeader()
+				want.CommandLength = int32(wire.Len())
 				err := target.Unmarshal(input)
 				if sameType {
 					require.NoError(t, err)
-					require.Equal(t, source.GetHeader(), target.GetHeader())
+					require.Equal(t, want, target.GetHeader())
 					require.Equal(t, wire.Bytes(), marshalCommandTestPDU(t, target))
 				} else {
 					var decoded *DecodeError
 					require.ErrorAs(t, err, &decoded)
 					require.Equal(t, data.ESME_RINVCMDID, decoded.Status)
-					require.Equal(t, source.GetHeader(), decoded.Header)
+					require.Equal(t, want, decoded.Header)
 					require.ErrorIs(t, err, smpperrors.ErrUnknownCommandID)
 				}
 				require.Equal(t, following, input.Bytes(), "command rejection crossed the frame boundary")
@@ -83,7 +85,9 @@ func TestUnmarshalZeroValueAcceptsItsOwnCommandType(t *testing.T) {
 		wire := NewBuffer(nil)
 		source.Marshal(wire)
 		require.NoError(t, target.Unmarshal(NewBuffer(wire.Bytes())))
-		require.Equal(t, source.GetHeader(), target.GetHeader())
+		want := source.GetHeader()
+		want.CommandLength = int32(wire.Len())
+		require.Equal(t, want, target.GetHeader())
 		require.Equal(t, wire.Bytes(), marshalCommandTestPDU(t, target))
 	}
 }

@@ -314,7 +314,7 @@ func TestNationalLanguageSendCompleteFrames(t *testing.T) {
 					t.Fatalf("literal oracle=%x want%x", got, tc.septets)
 				}
 				var m ShortMessage
-				caller := InfoElement{ID: 0x70, Data: []byte{0xaa, 0xbb}}
+				caller := InfoElement{ID: 0x80, Data: []byte{0xaa, 0xbb}}
 				if err := m.SetUDH(UDH{caller}); err != nil {
 					t.Fatal(err)
 				}
@@ -339,7 +339,7 @@ func TestNationalLanguageSplitBudgetsAndFrames(t *testing.T) {
 			for _, wide := range []bool{false, true} {
 				for extra := 0; extra < 7; extra++ {
 					t.Run(fmt.Sprintf("%s/packed%t/wide%t/extra%d", tc.name, packed, wide, extra), func(t *testing.T) {
-						caller := InfoElement{ID: 0x70, Data: bytes.Repeat([]byte{0xab}, extra)}
+						caller := InfoElement{ID: 0x80, Data: bytes.Repeat([]byte{0xab}, extra)}
 						header := UDH{caller}
 						if wide {
 							header = append(UDH{NewIEConcatMessage16Bit(1, 1, 0)}, header...)
@@ -376,7 +376,7 @@ func TestNationalLanguageSplitBudgetsAndFrames(t *testing.T) {
 							}
 							concatCount, callerCount := 0, 0
 							for _, ie := range h {
-								if ie.ID == 0x70 {
+								if ie.ID == 0x80 {
 									callerCount++
 									if !bytes.Equal(ie.Data, caller.Data) {
 										t.Fatal("caller IE changed")
@@ -481,7 +481,7 @@ func TestNationalLanguageCanonicalHeaderBudgets(t *testing.T) {
 				if err := m.SetLongMessageWithEnc(strings.Repeat(tc.language.text, 181), nliCodec(t, tc.language, packed)); err != nil {
 					t.Fatal(err)
 				}
-				parts, err := m.split()
+				parts, err := m.Split()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -489,7 +489,7 @@ func TestNationalLanguageCanonicalHeaderBudgets(t *testing.T) {
 					t.Fatalf("parts%d want2", len(parts))
 				}
 				for i, part := range parts {
-					if h := part.UDH().UDHL(); h != tc.header {
+					if h := part.UDH().EncodedLen(); h != tc.header {
 						t.Fatalf("header%d want%d", h, tc.header)
 					}
 					chars := tc.capacity
@@ -546,7 +546,7 @@ func TestNationalLanguageReceivedMessagesResegmentWithoutChangingSeptets(t *test
 					text += tc.text
 					septets = nliExpectedSeptets(t, text, tc)
 				}
-				header := UDH{{ID: 0x70, Data: []byte{0xab}}}
+				header := UDH{{ID: 0x80, Data: []byte{0xab}}}
 				if tc.locking != 0 {
 					header = append(header, InfoElement{ID: 0x25, Data: []byte{byte(tc.locking)}})
 				}
@@ -609,7 +609,7 @@ func TestNationalLanguagePackedReceiveUsesHeader(t *testing.T) {
 	for _, tc := range nliCases {
 		for extra := 0; extra < 7; extra++ {
 			t.Run(fmt.Sprintf("%s/extra%d", tc.name, extra), func(t *testing.T) {
-				ies := UDH{{ID: 0x70, Data: bytes.Repeat([]byte{0xab}, extra)}}
+				ies := UDH{{ID: 0x80, Data: bytes.Repeat([]byte{0xab}, extra)}}
 				if tc.locking != 0 {
 					ies = append(ies, InfoElement{ID: 0x25, Data: []byte{byte(tc.locking)}})
 				}
@@ -686,7 +686,7 @@ func TestNationalLanguageLongConstructorAndHeaderChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			for size := 0; size < 7; size++ {
-				header := UDH{{ID: 0x25, Data: []byte{1}}, {ID: 0x70, Data: bytes.Repeat([]byte{0xaa}, size)}}
+				header := UDH{{ID: 0x25, Data: []byte{1}}, {ID: 0x80, Data: bytes.Repeat([]byte{0xaa}, size)}}
 				if err := m.SetUDH(header); err != nil {
 					t.Fatal(err)
 				}
@@ -845,7 +845,7 @@ func TestNationalLanguageCustomCodingPreservesWireValue(t *testing.T) {
 func TestNationalLanguageRawPackedAmbiguityStillRejected(t *testing.T) {
 	tc := nliCases[2]
 	septets := nliExpectedSeptets(t, strings.Repeat(tc.text, 81), tc)
-	header := nliHeader(InfoElement{ID: 0x70, Data: []byte{0xab}}, InfoElement{ID: 0x25, Data: []byte{1}}, InfoElement{ID: 0x24, Data: []byte{1}})
+	header := nliHeader(InfoElement{ID: 0x80, Data: []byte{0xab}}, InfoElement{ID: 0x25, Data: []byte{1}}, InfoElement{ID: 0x24, Data: []byte{1}})
 	fill := (7 - len(header)*8%7) % 7
 	payload := nliExpectedPacked(t, septets, fill)
 	if len(gsm7.Unpack7Bit(payload, fill)) != len(septets)+1 {

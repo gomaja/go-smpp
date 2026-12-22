@@ -54,8 +54,8 @@ func packedMainHeader(fill int) pdu.UDH {
 		return nil
 	}
 	for n := 0; n < 7; n++ {
-		header := pdu.UDH{{ID: 0x70, Data: make([]byte, n)}}
-		if (7-(header.UDHL()*8)%7)%7 == fill {
+		header := pdu.UDH{{ID: 0x80, Data: make([]byte, n)}}
+		if (7-(header.EncodedLen()*8)%7)%7 == fill {
 			return header
 		}
 	}
@@ -144,7 +144,7 @@ func TestPackedMainCompatibility(t *testing.T) {
 		if err != nil || cached != text {
 			t.Fatalf("%s cached source=%q,%v; want=%q", name, cached, err, text)
 		}
-		if len(row.Wire)+header.UDHL() > 255 {
+		if len(row.Wire)+header.EncodedLen() > 255 {
 			continue
 		}
 		wire := pdu.NewBuffer(nil)

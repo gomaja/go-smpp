@@ -12,45 +12,33 @@ import (
 )
 
 func TestCustomStoreMarkWrittenPreservesReservation(t *testing.T) {
-	store := newTestCustomStore(t)
-	marker, ok := any(store).(interface {
-		MarkWritten(context.Context, gosmpp.Request, time.Time) (bool, error)
-	})
-	if !ok {
-		t.Fatal("custom store cannot atomically transition a pending reservation to written")
-	}
+	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(123456780, 0), Owner: 11, ID: 13}
 	if err := store.Set(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
 	sent := time.Unix(123456789, 987654321)
-	if marked, err := marker.MarkWritten(context.Background(), request, sent); err != nil || !marked {
+	if marked, err := store.MarkWritten(context.Background(), request, sent); err != nil || !marked {
 		t.Fatalf("pending reservation: marked=%v error=%v", marked, err)
 	}
 	written, ok := store.Get(context.Background(), request.GetSequenceNumber())
 	if !ok || written.Owner != request.Owner || written.ID != request.ID || !written.TimeSent.Equal(request.TimeSent) || !written.WrittenAt.Equal(sent) {
 		t.Fatalf("written metadata did not survive serialization: %+v", written)
 	}
-	if marked, err := marker.MarkWritten(context.Background(), written, time.Now()); err != nil || marked {
+	if marked, err := store.MarkWritten(context.Background(), written, time.Now()); err != nil || marked {
 		t.Fatalf("written timestamp changed twice: marked=%v error=%v", marked, err)
 	}
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := marker.MarkWritten(canceled, written, time.Now()); !errors.Is(err, context.Canceled) {
+	if _, err := store.MarkWritten(canceled, written, time.Now()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled operation: %v", err)
 	}
 }
 
 func TestCustomStoreMarkWrittenDoesNotRestoreCompletedRequest(t *testing.T) {
-	store := newTestCustomStore(t)
-	marker, ok := any(store).(interface {
-		MarkWritten(context.Context, gosmpp.Request, time.Time) (bool, error)
-	})
-	if !ok {
-		t.Fatal("custom store cannot atomically transition a pending reservation to written")
-	}
+	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), Owner: 17, ID: 19}
-	if marked, err := marker.MarkWritten(context.Background(), request, time.Now()); err != nil || marked {
+	if marked, err := store.MarkWritten(context.Background(), request, time.Now()); err != nil || marked {
 		t.Fatalf("absent request resurrected: marked=%v error=%v", marked, err)
 	}
 	changes := []struct {
@@ -62,14 +50,13 @@ func TestCustomStoreMarkWrittenDoesNotRestoreCompletedRequest(t *testing.T) {
 	}
 	for _, change := range changes {
 		t.Run(change.name, func(t *testing.T) {
-			store := newTestCustomStore(t)
-			marker := store
+			store := NewCustomStore()
 			replacement := request
 			change.change(&replacement)
 			if err := store.Set(context.Background(), replacement); err != nil {
 				t.Fatal(err)
 			}
-			if marked, err := marker.MarkWritten(context.Background(), request, time.Now()); err != nil || marked {
+			if marked, err := store.MarkWritten(context.Background(), request, time.Now()); err != nil || marked {
 				t.Fatalf("replacement changed: marked=%v error=%v", marked, err)
 			}
 			stored, ok := store.Get(context.Background(), request.GetSequenceNumber())
@@ -81,7 +68,7 @@ func TestCustomStoreMarkWrittenDoesNotRestoreCompletedRequest(t *testing.T) {
 }
 
 func TestCustomStoreMarkWrittenHasOneWinner(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), Owner: 23, ID: 29}
 	if err := store.Set(context.Background(), request); err != nil {
 		t.Fatal(err)

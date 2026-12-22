@@ -243,14 +243,14 @@ func TestPackedSplitRejectsMissingSelectorCache(t *testing.T) {
 func TestPackedSplitMayEndOnZeroSeptet(t *testing.T) {
 	text := strings.Repeat("@", 300)
 	packet := pdu.NewSubmitSM().(*pdu.SubmitSM)
-	if err := packet.Message.SetUDH(pdu.UDH{{ID: 0x70}}); err != nil {
+	if err := packet.Message.SetUDH(pdu.UDH{{ID: 0x80}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := packet.Message.SetLongMessageWithEnc(text, data.GSM7BITPACKED); err != nil {
 		t.Fatal(err)
 	}
 	header, err := packet.Message.UDH().MarshalBinary()
-	if err != nil || !bytes.Equal(header, []byte{2, 0x70, 0}) {
+	if err != nil || !bytes.Equal(header, []byte{2, 0x80, 0}) {
 		t.Fatalf("caller UDH=%x,%v", header, err)
 	}
 	parts, err := packet.Split()
@@ -266,7 +266,7 @@ func TestPackedSplitMayEndOnZeroSeptet(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(h) != 8 || h[0] != 7 || h[1] != 0 || h[2] != 3 || h[4] != 2 || int(h[5]) != i+1 || !bytes.Equal(h[6:], []byte{0x70, 0}) {
+		if len(h) != 8 || h[0] != 7 || h[1] != 0 || h[2] != 3 || h[4] != 2 || int(h[5]) != i+1 || !bytes.Equal(h[6:], []byte{0x80, 0}) {
 			t.Fatalf("part%d header=%x", i+1, h)
 		}
 		raw, err := part.Message.GetMessageData()

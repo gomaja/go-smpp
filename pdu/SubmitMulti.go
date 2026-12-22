@@ -56,23 +56,27 @@ func (c *SubmitMulti) GetResponse() PDU {
 // Marshal implements PDU interface.
 // SMPP v3.4 §4.5.1 Table 4-12: C-Octet maxima include NUL.
 func (c *SubmitMulti) Marshal(b *ByteBuffer) {
-	c.base.marshal(b, func(b *ByteBuffer) {
+	// Keep the derived CommandLength local for concurrent Marshal calls.
+	frame := c.base
+	frame.marshal(b, func(b *ByteBuffer) {
 		b.Grow(len(c.ServiceType) + len(c.ScheduleDeliveryTime) + len(c.ValidityPeriod) + 10)
 
 		_ = b.WriteCString(c.ServiceType)
 		c.SourceAddr.Marshal(b)
 		_ = c.DestAddrs.Marshal(b)
-		if c.Message.udHeader.hasNationalLanguage() {
-			c.EsmClass |= data.SM_UDH_GSM
+		// SMPP v3.4 §5.2.12 and TS 23.040 §9.2.3.24.
+		esmClass := c.EsmClass
+		if len(c.Message.udHeader) > 0 || len(c.Message.ignoredUDH) > 0 {
+			esmClass |= data.SM_UDH_GSM
 		}
-		_ = b.WriteByte(c.EsmClass)
+		_ = b.WriteByte(esmClass)
 		_ = b.WriteByte(c.ProtocolID)
 		_ = b.WriteByte(c.PriorityFlag)
 		_ = b.WriteCString(c.ScheduleDeliveryTime)
 		_ = b.WriteCString(c.ValidityPeriod)
 		_ = b.WriteByte(c.RegisteredDelivery)
 		_ = b.WriteByte(c.ReplaceIfPresentFlag)
-		if err := c.Message.validateUDHI(c.EsmClass&data.SM_UDH_GSM != 0); err != nil {
+		if err := c.Message.validateUDHI(esmClass&data.SM_UDH_GSM != 0); err != nil {
 			b.setError(err)
 			return
 		}

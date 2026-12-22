@@ -1,7 +1,9 @@
 package pdu
 
 import (
+	"bytes"
 	"fmt"
+	"slices"
 
 	"github.com/gomaja/go-smpp/data"
 	"github.com/gomaja/go-sms/encoding/tpdu"
@@ -15,11 +17,11 @@ import (
 // as defined in 3GPP TS 23.040 Section 9.2.3.24.
 type UDH []InfoElement
 
-// UDHL returns length (octets) of encoded UDH, including the UDHL byte.
+// EncodedLen returns length (octets) of encoded UDH, including the UDHL byte.
 //
 // If there is no InfoElement (IE), returns 0. If the body exceeds 255 octets,
 // returns -1; a 255-octet body has an encoded length of 256.
-func (u UDH) UDHL() (l int) {
+func (u UDH) EncodedLen() (l int) {
 	if len(u) == 0 {
 		return
 	}
@@ -41,11 +43,40 @@ func (u UDH) UDHL() (l int) {
 	return
 }
 
+// WireUDHL returns the length octet excluding itself (TS 23.040 §9.2.3.24).
+// An absent or unrepresentable header has no length octet.
+func (u UDH) WireUDHL() (byte, bool) {
+	n := u.EncodedLen()
+	if n <= 0 {
+		return 0, false
+	}
+	return byte(n - 1), true
+}
+
+func (u UDH) clone() UDH {
+	out := slices.Clone(u)
+	for i := range out {
+		out[i].Data = bytes.Clone(out[i].Data)
+	}
+	return out
+}
+
+// ParseToolkitResponseUserData parses binary TP-UD when a UICC Response Packet
+// is expected despite a missing UDHI bit (TS 31.115 §4.1). It does not identify
+// or interpret the packet. The returned payload shares ud.
+func ParseToolkitResponseUserData(ud []byte) (UDH, []byte, error) {
+	header, payload, err := tpdu.ParseUserDataAssumingHeader(ud)
+	if err != nil {
+		return nil, nil, err
+	}
+	return udhFromSMS(header), payload, nil
+}
+
 // MarshalBinary marshal UDH into bytes array
 // The first byte is UDHL
 // MarshalBinary preserve InformationElement order as they appears in the UDH
 func (u UDH) MarshalBinary() (b []byte, err error) {
-	reservedLength := u.UDHL()
+	reservedLength := u.EncodedLen()
 	if reservedLength == -1 {
 		err = fmt.Errorf("header limit (255 in marshal size) exceeds")
 		return

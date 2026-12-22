@@ -136,7 +136,7 @@ func TestCapacityExpiryAndMaximumSequence(t *testing.T) {
 		}
 	}
 	text, ready, err := receiver.Add(part(t, "overflow", 2, 1, 500, false))
-	if err != nil || !ready || text != "overflow" || len(receiver.pending) != maxMessages {
+	if err != nil || ready || text != "" || len(receiver.pending) != maxMessages {
 		t.Fatalf("capacity = %q, %t, %v", text, ready, err)
 	}
 	for _, m := range receiver.pending {
@@ -168,10 +168,7 @@ func TestIncompleteSARAndLastUDH(t *testing.T) {
 }
 
 func TestSARUsesSixteenBitReference(t *testing.T) {
-	// sar_msg_ref_num has two octets (SMPP v3.4 §5.3.2.22) and both are kept:
-	// a SAR part joins a 16-bit UDH message with the same reference, but never
-	// an 8-bit UDH message or a SAR message whose reference differs only in
-	// its high octet.
+	// SMPP v3.4 §5.3.2.22 defines a separate 16-bit SAR namespace.
 	var receiver Receiver
 	eight := part(t, "eight", 2, 1, 7, false)
 	if err := eight.Message.SetUDH(pdu.UDH{pdu.NewIEConcatMessage(2, 1, 7)}); err != nil {
@@ -190,11 +187,15 @@ func TestSARUsesSixteenBitReference(t *testing.T) {
 		t.Fatalf("SAR references differing in the high octet joined: %t, %v", ready, err)
 	}
 	text, ready, err := receiver.Add(part(t, "B", 2, 2, 0x1234, false))
+	if err != nil || ready {
+		t.Fatalf("SAR joined 16-bit UDH: %q, %t, %v", text, ready, err)
+	}
+	text, ready, err = receiver.Add(part(t, "B", 2, 2, 0x1234, true))
 	if err != nil || !ready || text != "AB" {
-		t.Fatalf("SAR and 16-bit UDH completion = %q, %t, %v", text, ready, err)
+		t.Fatalf("SAR completion: %q, %t, %v", text, ready, err)
 	}
 	text, ready, err = receiver.Add(part(t, "X", 2, 1, 0xab34, true))
-	if err != nil || !ready || text != "XY" || len(receiver.pending) != 2 {
+	if err != nil || !ready || text != "XY" || len(receiver.pending) != 3 {
 		t.Fatalf("SAR completion = %q, %t, %v, pending=%d", text, ready, err, len(receiver.pending))
 	}
 }
@@ -277,26 +278,26 @@ func TestReceiverInterleavedConcat(t *testing.T) {
 	}{
 		{
 			"interleaved_8bit",
-			pdu.UDH{{ID: 0x70, Data: []byte{0xaa}}, pdu.NewIEConcatMessage16Bit(3, 2, 0x5678), {ID: 0x71}, pdu.NewIEConcatMessage(2, 1, 7), {ID: 0x72, Data: []byte{0}}, {ID: 8, Data: []byte{0x12}}, {ID: 0x73}},
-			[]byte{24, 0x70, 1, 0xaa, 8, 4, 0x56, 0x78, 3, 2, 0x71, 0, 0, 3, 7, 2, 1, 0x72, 1, 0, 8, 1, 0x12, 0x73, 0},
+			pdu.UDH{{ID: 0x80, Data: []byte{0xaa}}, pdu.NewIEConcatMessage16Bit(3, 2, 0x5678), {ID: 0x81}, pdu.NewIEConcatMessage(2, 1, 7), {ID: 0x82, Data: []byte{0}}, {ID: 8, Data: []byte{0x12}}, {ID: 0x83}},
+			[]byte{24, 0x80, 1, 0xaa, 8, 4, 0x56, 0x78, 3, 2, 0x81, 0, 0, 3, 7, 2, 1, 0x82, 1, 0, 8, 1, 0x12, 0x83, 0},
 			pdu.NewIEConcatMessage(2, 2, 7),
 		},
 		{
 			"interleaved_16bit",
-			pdu.UDH{{ID: 0x70, Data: []byte{0xaa}}, pdu.NewIEConcatMessage(3, 2, 9), {ID: 0x71}, pdu.NewIEConcatMessage16Bit(2, 1, 0x1234), {ID: 0x72, Data: []byte{0}}, {ID: 0, Data: []byte{7}}, {ID: 0x73}},
-			[]byte{24, 0x70, 1, 0xaa, 0, 3, 9, 3, 2, 0x71, 0, 8, 4, 0x12, 0x34, 2, 1, 0x72, 1, 0, 0, 1, 7, 0x73, 0},
+			pdu.UDH{{ID: 0x80, Data: []byte{0xaa}}, pdu.NewIEConcatMessage(3, 2, 9), {ID: 0x81}, pdu.NewIEConcatMessage16Bit(2, 1, 0x1234), {ID: 0x82, Data: []byte{0}}, {ID: 0, Data: []byte{7}}, {ID: 0x83}},
+			[]byte{24, 0x80, 1, 0xaa, 0, 3, 9, 3, 2, 0x81, 0, 8, 4, 0x12, 0x34, 2, 1, 0x82, 1, 0, 0, 1, 7, 0x83, 0},
 			pdu.NewIEConcatMessage16Bit(2, 2, 0x1234),
 		},
 		{
 			"malformed_before_8bit",
-			pdu.UDH{{ID: 0x70}, {ID: 8, Data: []byte{0x12}}, {ID: 0x71}, pdu.NewIEConcatMessage(2, 1, 7), {ID: 0x72}},
-			[]byte{14, 0x70, 0, 8, 1, 0x12, 0x71, 0, 0, 3, 7, 2, 1, 0x72, 0},
+			pdu.UDH{{ID: 0x80}, {ID: 8, Data: []byte{0x12}}, {ID: 0x81}, pdu.NewIEConcatMessage(2, 1, 7), {ID: 0x82}},
+			[]byte{14, 0x80, 0, 8, 1, 0x12, 0x81, 0, 0, 3, 7, 2, 1, 0x82, 0},
 			pdu.NewIEConcatMessage(2, 2, 7),
 		},
 		{
 			"malformed_before_16bit",
-			pdu.UDH{{ID: 0x70}, {ID: 0, Data: []byte{7}}, {ID: 0x71}, pdu.NewIEConcatMessage16Bit(2, 1, 0x1234), {ID: 0x72}},
-			[]byte{15, 0x70, 0, 0, 1, 7, 0x71, 0, 8, 4, 0x12, 0x34, 2, 1, 0x72, 0},
+			pdu.UDH{{ID: 0x80}, {ID: 0, Data: []byte{7}}, {ID: 0x81}, pdu.NewIEConcatMessage16Bit(2, 1, 0x1234), {ID: 0x82}},
+			[]byte{15, 0x80, 0, 0, 1, 7, 0x81, 0, 8, 4, 0x12, 0x34, 2, 1, 0x82, 0},
 			pdu.NewIEConcatMessage16Bit(2, 2, 0x1234),
 		},
 	} {
@@ -325,6 +326,21 @@ func TestReceiverInterleavedConcat(t *testing.T) {
 					t.Fatalf("last part = %q, %t, %v; want AB", text, ready, err)
 				}
 			})
+		}
+	}
+}
+
+func TestConflictingDuplicateDiscardsAssembly(t *testing.T) {
+	var r Receiver
+	for _, sar := range []bool{false, true} {
+		if _, ready, err := r.Add(part(t, "A", 2, 1, 7, sar)); err != nil || ready {
+			t.Fatal("first part")
+		}
+		if _, ready, err := r.Add(part(t, "B", 2, 1, 7, sar)); err == nil || ready {
+			t.Fatal("accepted conflicting duplicate")
+		}
+		if _, ready, err := r.Add(part(t, "C", 2, 2, 7, sar)); err != nil || ready {
+			t.Fatal("completed conflicting assembly")
 		}
 	}
 }

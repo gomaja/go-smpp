@@ -188,7 +188,7 @@ func TestAdoptionGSM7SubstitutionTextHandoff(t *testing.T) {
 							t.Fatal(err)
 						}
 						if packed {
-							want, err = gsm7.Pack7BitCR(want, (7-part.UDH().UDHL()*8%7)%7)
+							want, err = gsm7.Pack7BitCR(want, (7-part.UDH().EncodedLen()*8%7)%7)
 							if err != nil {
 								t.Fatal(err)
 							}

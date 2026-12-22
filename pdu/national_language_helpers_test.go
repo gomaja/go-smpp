@@ -63,7 +63,7 @@ func TestNationalLanguageSendingCannotHideIEsInIgnoredUDH(t *testing.T) {
 	if !bytes.Equal(nliMarshal(t, packet), wire) {
 		t.Fatal("failed setter changed ignored header or payload")
 	}
-	if err := message.SetUDH(UDH{{ID: 0x70, Data: []byte{1}}}); err != nil {
+	if err := message.SetUDH(UDH{{ID: 0x80, Data: []byte{1}}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := message.SetMessageWithEncoding("Ğ", codec); err != nil {
@@ -85,7 +85,7 @@ func TestNationalLanguageRawDoubleEscapeStaysTogether(t *testing.T) {
 		payload := septets
 		codec := data.GSM7BIT
 		if packed {
-			payload = nliExpectedPacked(t, septets, packedFillBits(header.UDHL()))
+			payload = nliExpectedPacked(t, septets, packedFillBits(header.EncodedLen()))
 			codec = data.GSM7BITPACKED
 		}
 		p := NewSubmitSM().(*SubmitSM)
@@ -134,7 +134,7 @@ func TestNationalLanguageSetUDHPreservesConfiguredSelectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.SetUDH(UDH{{ID: 0x70, Data: []byte{7}}}); err != nil {
+	if err := m.SetUDH(UDH{{ID: 0x80, Data: []byte{7}}}); err != nil {
 		t.Fatal(err)
 	}
 	nliCheckHeader(t, m.UDH(), nliCase{locking: 1, single: 1})
@@ -170,9 +170,9 @@ func TestNationalLanguageEscapedZeroFitsPackedBudget(t *testing.T) {
 		// H133 becomes H138 after concat; fill2 leaves two payload octets.
 		// ESC 00 fits and must not be mistaken for a padding septet. ESC CR
 		// needs three octets under the existing CR-doubling rule, so cannot fit.
-		header := UDH{{ID: 0x70, Data: bytes.Repeat([]byte{7}, 124)}, {ID: 0x24, Data: []byte{1}}, {ID: 0x25, Data: []byte{1}}}
+		header := UDH{{ID: 0x80, Data: bytes.Repeat([]byte{7}, 124)}, {ID: 0x24, Data: []byte{1}}, {ID: 0x25, Data: []byte{1}}}
 		septets := bytes.Repeat([]byte{0x1b, terminal}, 6)
-		payload := nliExpectedPacked(t, septets, packedFillBits(header.UDHL()))
+		payload := nliExpectedPacked(t, septets, packedFillBits(header.EncodedLen()))
 		p := NewSubmitSM().(*SubmitSM)
 		if err := p.Message.SetUDH(header); err != nil {
 			t.Fatal(err)

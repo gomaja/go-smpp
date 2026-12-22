@@ -38,11 +38,11 @@ func TestLongMessagePackedSeptetBudgets(t *testing.T) {
 		require.NoError(t, err)
 		var joined string
 		for _, p := range parts {
-			require.LessOrEqual(t, len(p.messageData)+p.UDH().UDHL(), 140)
+			require.LessOrEqual(t, len(p.messageData)+p.UDH().EncodedLen(), 140)
 			wire := NewBuffer(nil)
 			request := NewSubmitSM().(*SubmitSM)
 			request.Message = *p
-			if p.UDH().UDHL() > 0 {
+			if p.UDH().EncodedLen() > 0 {
 				request.EsmClass = data.SM_UDH_GSM
 			}
 			request.Marshal(wire)
@@ -69,7 +69,7 @@ func TestLongMessagePackedSeptetBudgets(t *testing.T) {
 			b := NewBuffer(nil)
 			require.NoError(t, p.Marshal(b))
 			// TS 23.040 §9.2.3.24: start after the next septet boundary.
-			startBit := ((p.UDH().UDHL()*8 + 6) / 7) * 7
+			startBit := ((p.UDH().EncodedLen()*8 + 6) / 7) * 7
 			for i, want := range septets {
 				var value byte
 				for k := 0; k < 7; k++ {
@@ -258,7 +258,7 @@ func TestLongMessageUTF16OctetBudgets(t *testing.T) {
 		require.NoError(t, err)
 		var joined string
 		for _, p := range parts {
-			require.LessOrEqual(t, len(p.messageData)+p.UDH().UDHL(), 140, "UTF16 encoded octet budget")
+			require.LessOrEqual(t, len(p.messageData)+p.UDH().EncodedLen(), 140, "UTF16 encoded octet budget")
 			decoded, err := p.GetMessage()
 			require.NoError(t, err)
 			joined += decoded
@@ -631,7 +631,7 @@ func TestShortMessage(t *testing.T) {
 }
 
 func TestPackedMessageWireDecoding(t *testing.T) {
-	for _, u := range []UDH{nil, {NewIEConcatMessage(2, 1, 1)}, {NewIEConcatMessage(2, 1, 1), {ID: 0x70}}} {
+	for _, u := range []UDH{nil, {NewIEConcatMessage(2, 1, 1)}, {NewIEConcatMessage(2, 1, 1), {ID: 0x80}}} {
 		for n := 1; n <= 170; n++ {
 			text := strings.Repeat("A", n)
 			if n == 7 {
@@ -652,7 +652,7 @@ func TestPackedMessageWireDecoding(t *testing.T) {
 			require.NoError(t, err)
 			got, err := parsed.(*SubmitSM).Message.GetMessageWithEncoding(data.GSM7BITPACKED)
 			require.NoError(t, err)
-			require.Equal(t, text, got, "header %d length %d", u.UDHL(), n)
+			require.Equal(t, text, got, "header %d length %d", u.EncodedLen(), n)
 		}
 	}
 }
@@ -698,7 +698,7 @@ func TestCustomGSMAlphabetSplitting(t *testing.T) {
 	}
 }
 func TestIgnoredUDHPreservesPayloadAndWire(t *testing.T) {
-	for _, header := range [][]byte{{4, 0, 3, 1, 2}, {1, 0}, {6, 0, 3, 1, 2, 1, 0x70}, {0}} {
+	for _, header := range [][]byte{{4, 0, 3, 1, 2}, {1, 0}, {6, 0, 3, 1, 2, 1, 0x80}, {0}} {
 		p := NewSubmitSM().(*SubmitSM)
 		p.EsmClass = data.SM_UDH_GSM
 		require.NoError(t, p.Message.SetMessageDataWithEncoding(append(append([]byte(nil), header...), []byte("hello")...), data.GSM7BIT))
@@ -744,7 +744,7 @@ func TestSplitRetainsZeroSpareAsAt(t *testing.T) {
 	require.NoError(t, err)
 	sm, err := NewBinaryShortMessageWithEncoding(raw, data.GSM7BITPACKED)
 	require.NoError(t, err)
-	parts, err := sm.split()
+	parts, err := sm.Split()
 	require.NoError(t, err)
 	var joined string
 	for _, part := range parts {
@@ -761,8 +761,8 @@ func TestSplitRetainsZeroSpareAsAt(t *testing.T) {
 }
 
 func TestPackedMessageWirePadding(t *testing.T) {
-	for _, u := range []UDH{nil, {NewIEConcatMessage(2, 1, 1)}, {NewIEConcatMessage16Bit(2, 1, 1)}, {NewIEConcatMessage(2, 1, 1), {ID: 0x70}}} {
-		fill := packedFillBits(u.UDHL())
+	for _, u := range []UDH{nil, {NewIEConcatMessage(2, 1, 1)}, {NewIEConcatMessage16Bit(2, 1, 1)}, {NewIEConcatMessage(2, 1, 1), {ID: 0x80}}} {
+		fill := packedFillBits(u.EncodedLen())
 		for n := 1; n <= 40; n++ {
 			if (8-(n*7+fill)%8)%8 != 7 {
 				continue
@@ -826,7 +826,7 @@ func TestCustomDefaultAlphabetUsesSuppliedCodec(t *testing.T) {
 			var joined string
 			for _, part := range parts {
 				raw, _ := part.GetMessageData()
-				require.LessOrEqual(t, len(raw)+part.UDH().UDHL(), 140)
+				require.LessOrEqual(t, len(raw)+part.UDH().EncodedLen(), 140)
 				got, err := enc.Decode(raw)
 				require.NoError(t, err)
 				joined += got
@@ -855,7 +855,7 @@ func TestSplitPackedTailsFollowCRPolicy(t *testing.T) {
 		require.NoError(t, err)
 		sm, err := NewBinaryShortMessageWithEncoding(raw, data.GSM7BITPACKED)
 		require.NoError(t, err)
-		parts, err := sm.split()
+		parts, err := sm.Split()
 		if tc.reject {
 			require.Error(t, err, "whole CR pad still has no exact count")
 		} else {
@@ -875,7 +875,7 @@ func TestSplitPackedTailsFollowCRPolicy(t *testing.T) {
 		require.Equal(t, raw, sm.messageData)
 		known, err := NewShortMessageWithEncoding(tc.text, data.GSM7BITPACKED)
 		require.NoError(t, err)
-		_, err = known.split()
+		_, err = known.Split()
 		require.NoError(t, err, "retained original source text resolves the count")
 	}
 }
@@ -904,7 +904,7 @@ func TestMarshalRejectsTruncatedDeclaredUDH(t *testing.T) {
 
 func TestCustomPackedCodecAlignment(t *testing.T) {
 	enc := data.NewCustomEncoding(0, data.GSM7BITPACKED)
-	for _, u := range []UDH{{NewIEConcatMessage(2, 1, 1)}, {NewIEConcatMessage(2, 1, 1), {ID: 0x70}}} {
+	for _, u := range []UDH{{NewIEConcatMessage(2, 1, 1)}, {NewIEConcatMessage(2, 1, 1), {ID: 0x80}}} {
 		sm, err := NewShortMessageWithEncoding("testing", enc)
 		require.NoError(t, err)
 		require.NoError(t, sm.SetUDH(u))
@@ -1020,7 +1020,7 @@ func TestPackedTerminalCRPaddingOnWire(t *testing.T) {
 			got, err := m.GetMessageWithEncoding(data.GSM7BITPACKED)
 			require.NoError(t, err)
 			expected := text
-			if (packedFillBits(header.UDHL())+n*7)%8 == 0 {
+			if (packedFillBits(header.EncodedLen())+n*7)%8 == 0 {
 				// TS 23.038 §6.1.2.3.1: inferred receive keeps the doubled CR.
 				expected += "\r"
 			}

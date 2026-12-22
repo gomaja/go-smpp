@@ -3,95 +3,16 @@ package main
 import (
 	"context"
 	"errors"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/allegro/bigcache/v3"
 	gosmpp "github.com/gomaja/go-smpp"
 	"github.com/gomaja/go-smpp/pdu"
 )
 
-func newTestCustomStore(t *testing.T) CustomStore {
-	t.Helper()
-	config := bigcache.DefaultConfig(time.Hour)
-	config.Shards = 1
-	config.MaxEntriesInWindow = 16
-	config.MaxEntrySize = 256
-	config.CleanWindow = 0
-	return newTestCustomStoreWithConfig(t, config)
-}
-
-func newTestCustomStoreWithConfig(t *testing.T, config bigcache.Config) CustomStore {
-	t.Helper()
-	cache, err := bigcache.New(context.Background(), config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := cache.Close(); err != nil {
-			t.Errorf("close cache: %v", err)
-		}
-	})
-	return CustomStore{store: cache, mu: &sync.RWMutex{}, reservations: make(map[string][]byte), written: &writtenCounts{owners: make(map[uint64]int)}}
-}
-
-func TestCustomStoreRetainsReservationsAfterCacheEviction(t *testing.T) {
-	expired := make(chan string, 1)
-	config := bigcache.DefaultConfig(time.Second)
-	config.Shards = 1
-	config.MaxEntriesInWindow = 16
-	config.MaxEntrySize = 256
-	config.CleanWindow = 0
-	config.OnRemoveWithReason = func(key string, _ []byte, reason bigcache.RemoveReason) {
-		if reason == bigcache.Expired {
-			expired <- key
-		}
-	}
-	store := newTestCustomStoreWithConfig(t, config)
-	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Now(), Owner: 53, ID: 59}
-	if err := store.Set(context.Background(), request); err != nil {
-		t.Fatal(err)
-	}
-	// bigcache stores second-resolution timestamps. Wait for the next second,
-	// then Set triggers expiry without a background cleanup worker.
-	timer := time.NewTimer(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
-	defer timer.Stop()
-	<-timer.C
-	trigger := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Now(), Owner: 53, ID: 61}
-	if err := store.Set(context.Background(), trigger); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case key := <-expired:
-		if key != strconv.Itoa(int(request.GetSequenceNumber())) {
-			t.Fatalf("wrong cache entry expired: %q", key)
-		}
-	default:
-		t.Fatal("cache expiry probe did not evict the pending reservation")
-	}
-	if _, err := store.store.Get(strconv.Itoa(int(request.GetSequenceNumber()))); !errors.Is(err, bigcache.ErrEntryNotFound) {
-		t.Fatalf("underlying cache still contains expired entry: %v", err)
-	}
-	stored, ok := store.Get(context.Background(), request.GetSequenceNumber())
-	if !ok || stored.Owner != request.Owner || stored.ID != request.ID || !stored.TimeSent.Equal(request.TimeSent) {
-		t.Fatalf("cache eviction lost a pending reservation: %+v, found=%t", stored, ok)
-	}
-	if length, err := store.Length(context.Background()); err != nil || length != 2 {
-		t.Errorf("pending reservations after cache eviction = %d, %v, want 2", length, err)
-	}
-	if requests := store.List(context.Background()); len(requests) != 2 {
-		t.Errorf("cache eviction dropped List reservations: %+v", requests)
-	}
-	removed, err := store.Delete(context.Background(), request)
-	if err != nil || !removed {
-		t.Errorf("claim evicted reservation = %t, %v", removed, err)
-	}
-}
-
 func TestCustomStorePreservesRequestTimestamp(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(123456789, 987654321)}
 	if err := store.Set(context.Background(), request); err != nil {
 		t.Fatal(err)
@@ -106,7 +27,7 @@ func TestCustomStorePreservesRequestTimestamp(t *testing.T) {
 }
 
 func TestCustomStoreRejectsEncodingFailureWithoutAddingRequest(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(123456789, 0)}
 	if err := store.Set(context.Background(), request); err != nil {
 		t.Fatal(err)
@@ -130,15 +51,12 @@ func TestCustomStoreRejectsEncodingFailureWithoutAddingRequest(t *testing.T) {
 }
 
 func TestCustomStoreListSkipsCorruptEntry(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(123456789, 0)}
 	if err := store.Set(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.store.Set("corrupt", []byte{0xff}); err != nil {
-		t.Fatal(err)
-	}
-	store.reservations["corrupt"] = []byte{0xff}
+	store.reservations[-1] = []byte{0xff}
 	requests := store.List(context.Background())
 	if len(requests) != 1 || requests[0].PDU == nil {
 		t.Errorf("List returned invalid reservations: %+v", requests)
@@ -146,16 +64,10 @@ func TestCustomStoreListSkipsCorruptEntry(t *testing.T) {
 }
 
 func TestCustomStoreClearRemovesRetainedReservations(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Now(), Owner: 67, ID: 71}
 	if err := store.Set(context.Background(), request); err != nil {
 		t.Fatal(err)
-	}
-	if err := store.store.Delete(strconv.Itoa(int(request.GetSequenceNumber()))); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := store.Get(context.Background(), request.GetSequenceNumber()); !ok {
-		t.Fatal("cache eviction lost the retained reservation")
 	}
 	if err := store.Clear(context.Background()); err != nil {
 		t.Fatal(err)
@@ -175,7 +87,7 @@ func TestCustomStoreClearRemovesRetainedReservations(t *testing.T) {
 }
 
 func TestCustomStorePreservesReservationMetadata(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	request := gosmpp.Request{
 		PDU:      pdu.NewEnquireLink(),
 		TimeSent: time.Now(),
@@ -209,7 +121,7 @@ func TestCustomStoreConditionalDeletePreservesReplacement(t *testing.T) {
 	}
 	for _, change := range changes {
 		t.Run(change.name, func(t *testing.T) {
-			store := newTestCustomStore(t)
+			store := NewCustomStore()
 			original := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(123456789, 0), Owner: 3, ID: 4}
 			if err := store.Set(context.Background(), original); err != nil {
 				t.Fatal(err)
@@ -243,7 +155,7 @@ func TestCustomStoreConditionalDeletePreservesReplacement(t *testing.T) {
 }
 
 func TestCustomStoreConditionalDeleteHasOneWinner(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Now(), Owner: 31, ID: 47}
 	if err := store.Set(context.Background(), request); err != nil {
 		t.Fatal(err)
@@ -280,5 +192,88 @@ func TestCustomStoreConditionalDeleteHasOneWinner(t *testing.T) {
 	}
 	if winners != 1 {
 		t.Errorf("completion winners = %d, want exactly one", winners)
+	}
+}
+
+func TestSerializedReservationSnapshot(t *testing.T) {
+	ctx := t.Context()
+	s := NewCustomStore()
+	submit := pdu.NewSubmitSM().(*pdu.SubmitSM)
+	submit.ServiceType = "text"
+	r := gosmpp.Request{PDU: submit, Owner: 1<<63 + 1, ID: 1<<63 + 2, Lineage: 1<<63 + 3, TimeSent: time.Unix(0, 0)}
+	if err := s.Set(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	submit.ServiceType = "other"
+	key := r.GetSequenceNumber()
+	first, ok := s.Get(ctx, key)
+	if !ok || !first.WrittenAt.IsZero() || first.PDU.(*pdu.SubmitSM).ServiceType != "text" {
+		t.Fatalf("bad pending snapshot: %+v", first)
+	}
+	first.PDU.(*pdu.SubmitSM).ServiceType = "edit"
+	written := time.Unix(15, 123456789)
+	if ok, err := s.MarkWritten(ctx, r, written); err != nil || !ok {
+		t.Fatalf("mark written: %t, %v", ok, err)
+	}
+	got, ok := s.Get(ctx, key)
+	if !ok || got.Owner != r.Owner || got.ID != r.ID || got.Lineage != r.Lineage || !got.TimeSent.Equal(r.TimeSent) || !got.WrittenAt.Equal(written) || got.PDU.(*pdu.SubmitSM).ServiceType != "text" {
+		t.Fatalf("bad written snapshot: %+v", got)
+	}
+}
+
+func TestCorruptRecordRemainsReserved(t *testing.T) {
+	s := NewCustomStore()
+	ctx := t.Context()
+	r := gosmpp.Request{PDU: pdu.NewSubmitSM(), Owner: 1, ID: 2}
+	if err := s.Set(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	key := r.GetSequenceNumber()
+	record := s.reservations[key]
+	for i := range record {
+		if _, err := deserialize(key, record[:i]); err == nil {
+			t.Fatalf("accepted truncated record of %d bytes", i)
+		}
+	}
+	record[0] ^= 1
+	if _, ok := s.Get(ctx, key); ok {
+		t.Fatal("corrupt read succeeded")
+	}
+	if ok, err := s.MarkWritten(ctx, r, time.Now()); ok || err == nil {
+		t.Fatal("corrupt mark succeeded")
+	}
+	if ok, err := s.Delete(ctx, r); ok || err == nil {
+		t.Fatal("corrupt delete succeeded")
+	}
+	if err := s.Set(ctx, r); !errors.Is(err, gosmpp.ErrSequenceInUse) {
+		t.Fatalf("lost reservation: %v", err)
+	}
+}
+
+func TestCanceledOperationsPreserveReservation(t *testing.T) {
+	s := NewCustomStore()
+	r := gosmpp.Request{PDU: pdu.NewSubmitSM()}
+	if err := s.Set(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, ok := s.Get(ctx, r.GetSequenceNumber()); ok || s.List(ctx) != nil {
+		t.Fatal("canceled read")
+	}
+	if ok, err := s.MarkWritten(ctx, r, time.Now()); ok || !errors.Is(err, context.Canceled) {
+		t.Fatal("canceled mark")
+	}
+	if ok, err := s.Delete(ctx, r); ok || !errors.Is(err, context.Canceled) {
+		t.Fatal("canceled delete")
+	}
+	if err := s.Clear(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal("canceled clear")
+	}
+	if _, err := s.Length(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal("canceled length")
+	}
+	if got, ok := s.Get(t.Context(), r.GetSequenceNumber()); !ok || !got.WrittenAt.IsZero() {
+		t.Fatal("reservation changed")
 	}
 }

@@ -12,7 +12,7 @@ import (
 )
 
 func TestCustomStoreDuplicateSequenceHasOneReservation(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	const contenders = 64
 	type result struct {
 		request gosmpp.Request
@@ -55,7 +55,7 @@ func TestCustomStoreDuplicateSequenceHasOneReservation(t *testing.T) {
 }
 
 func TestCustomStoreDeletePendingSnapshotAfterWritten(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	reserved := gosmpp.Request{PDU: pdu.NewEnquireLink(), Owner: 79, ID: 83}
 	if err := store.Set(context.Background(), reserved); err != nil {
 		t.Fatal(err)
@@ -76,7 +76,7 @@ func TestCustomStoreDeletePendingSnapshotAfterWritten(t *testing.T) {
 }
 
 func TestCustomStoreWrittenAtPreservesReservationTime(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	reserved := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(123, 456), Owner: 89, ID: 97, Lineage: 91}
 	if err := store.Set(context.Background(), reserved); err != nil {
 		t.Fatal(err)
@@ -117,7 +117,7 @@ func TestCustomStoreReservationIdentityGuardsCompletion(t *testing.T) {
 	}
 	for _, change := range changes {
 		t.Run(change.name, func(t *testing.T) {
-			store := newTestCustomStore(t)
+			store := NewCustomStore()
 			reserved := gosmpp.Request{PDU: pdu.NewEnquireLink(), Owner: 101, ID: 103}
 			if err := store.Set(context.Background(), reserved); err != nil {
 				t.Fatal(err)
@@ -138,7 +138,7 @@ func TestCustomStoreReservationIdentityGuardsCompletion(t *testing.T) {
 }
 
 func TestCustomStoreSetHonorsCancellation(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	request := gosmpp.Request{PDU: pdu.NewEnquireLink(), Owner: 107, ID: 109}
@@ -151,7 +151,7 @@ func TestCustomStoreSetHonorsCancellation(t *testing.T) {
 }
 
 func TestCustomStoreMarkWrittenDoesNotChangeReplacement(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	original := gosmpp.Request{PDU: pdu.NewEnquireLink(), Owner: 113, ID: 127}
 	if err := store.Set(context.Background(), original); err != nil {
 		t.Fatal(err)
@@ -176,7 +176,7 @@ func TestCustomStoreMarkWrittenDoesNotChangeReplacement(t *testing.T) {
 }
 
 func TestCustomStoreCompletionUsesIdentityWithoutTimestamp(t *testing.T) {
-	store := newTestCustomStore(t)
+	store := NewCustomStore()
 	reserved := gosmpp.Request{PDU: pdu.NewEnquireLink(), TimeSent: time.Unix(130, 7), Owner: 131, ID: 137}
 	if err := store.Set(context.Background(), reserved); err != nil {
 		t.Fatal(err)

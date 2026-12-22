@@ -42,7 +42,7 @@ func TestSubmitSMSplitRebuiltSinglePart(t *testing.T) {
 					require.NoError(t, s.Message.SetLongMessageDataWithEncoding(input, data.BINARY8BIT2))
 					kept := []Field{
 						NewFieldUint16(TagUserMessageReference, 0x1234),
-						NewField(TagMessagePayload, []byte{0x42}),
+						NewField(Tag(0x7776), []byte{0x42}),
 						NewField(Tag(0x7777), []byte{9, 8}),
 					}
 					for _, field := range kept {

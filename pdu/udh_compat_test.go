@@ -63,18 +63,18 @@ func TestUDHUnmarshalDifferential(t *testing.T) {
 	for udhl := 0; udhl <= 255; udhl++ {
 		for iedl := 0; iedl <= 255; iedl++ {
 			raw := make([]byte, udhl+3)
-			raw[0], raw[1], raw[2] = byte(udhl), 0x70, byte(iedl)
+			raw[0], raw[1], raw[2] = byte(udhl), 0x80, byte(iedl)
 			compareMainUDHDecode(t, raw)
 		}
 	}
 	for _, raw := range [][]byte{
-		nil, {}, {0}, {0, 'A'}, {1, 0x70}, {2, 0x70, 0},
-		{2, 0x70, 1, 'A'}, {3, 0x70, 1, 'A', 'B'},
+		nil, {}, {0}, {0, 'A'}, {1, 0x80}, {2, 0x80, 0},
+		{2, 0x80, 1, 'A'}, {3, 0x80, 1, 'A', 'B'},
 		{5, 0, 3, 7, 2}, {5, 0, 3, 7, 2, 1, 'A'},
-		{6, 0, 3, 7, 2, 1, 0x70, 'A'},
-		{7, 0, 3, 7, 2, 1, 0x70, 0, 'A'},
-		{6, 0x70, 1, 1, 0x70, 1, 2, 'A'},
-		{8, 0xff, 0, 0x70, 1, 1, 0x70, 1, 2, 'A'},
+		{6, 0, 3, 7, 2, 1, 0x80, 'A'},
+		{7, 0, 3, 7, 2, 1, 0x80, 0, 'A'},
+		{6, 0x80, 1, 1, 0x80, 1, 2, 'A'},
+		{8, 0xff, 0, 0x80, 1, 1, 0x80, 1, 2, 'A'},
 	} {
 		compareMainUDHDecode(t, raw)
 	}
@@ -83,9 +83,9 @@ func TestUDHUnmarshalDifferential(t *testing.T) {
 
 func TestUDHMarshalDifferential(t *testing.T) {
 	rng := rand.New(rand.NewPCG(23, 40))
-	headers := []UDH{nil, {}, {{ID: 0x70}}, {NewIEConcatMessage(2, 1, 7)}, {NewIEConcatMessage16Bit(2, 1, 0x1234)}}
+	headers := []UDH{nil, {}, {{ID: 0x80}}, {NewIEConcatMessage(2, 1, 7)}, {NewIEConcatMessage16Bit(2, 1, 0x1234)}}
 	for _, size := range []int{252, 253, 254, 255, 256, 65535} {
-		headers = append(headers, UDH{{ID: 0x70, Data: make([]byte, size)}})
+		headers = append(headers, UDH{{ID: 0x80, Data: make([]byte, size)}})
 	}
 	for i := 0; i < 2048; i++ {
 		u := make(UDH, rng.IntN(16))
@@ -110,22 +110,22 @@ func TestUDHMarshalDifferential(t *testing.T) {
 		case len(body) > 255:
 			require.EqualError(t, err, "header limit (255 in marshal size) exceeds")
 			require.Nil(t, got)
-			require.Equal(t, -1, u.UDHL())
+			require.Equal(t, -1, u.EncodedLen())
 		case len(u) == 0:
 			require.NoError(t, err)
 			require.Nil(t, got)
-			require.Zero(t, u.UDHL())
+			require.Zero(t, u.EncodedLen())
 		default:
 			require.NoError(t, err)
 			require.Equal(t, append([]byte{byte(len(body))}, body...), got)
-			require.Equal(t, len(got), u.UDHL())
+			require.Equal(t, len(got), u.EncodedLen())
 			compareMainUDHDecode(t, got)
 		}
 	}
 }
 
 func TestUDHDecodedDataOwnership(t *testing.T) {
-	src := []byte{8, 0x70, 1, 1, 0x70, 1, 2, 0xff, 0, 'A'}
+	src := []byte{8, 0x80, 1, 1, 0x80, 1, 2, 0xff, 0, 'A'}
 	var u UDH
 	n, err := u.UnmarshalBinary(src)
 	require.NoError(t, err)
@@ -134,7 +134,7 @@ func TestUDHDecodedDataOwnership(t *testing.T) {
 	require.Equal(t, []byte{1}, u[0].Data)
 	require.Equal(t, []byte{2}, u[1].Data)
 	require.Empty(t, u[2].Data)
-	ie, ok := u.FindInfoElement(0x70)
+	ie, ok := u.FindInfoElement(0x80)
 	require.True(t, ok)
 	require.Same(t, &u[0], ie)
 	ie.Data[0] = 7
@@ -176,10 +176,10 @@ func frameMessage(t *testing.T, p PDU) *ShortMessage {
 func TestUDHMessageWireCompatibility(t *testing.T) {
 	for _, id := range []uint32{uint32(data.DELIVER_SM), uint32(data.SUBMIT_SM), uint32(data.SUBMIT_MULTI)} {
 		for _, field := range [][]byte{
-			nil, {0}, {0, 'A'}, {1, 0x70}, {1, 0x70, 'A'},
-			{2, 0x70, 1, 'A'}, {6, 0, 3, 7, 2, 1, 0x70, 'A'},
+			nil, {0}, {0, 'A'}, {1, 0x80}, {1, 0x80, 'A'},
+			{2, 0x80, 1, 'A'}, {6, 0, 3, 7, 2, 1, 0x80, 'A'},
 			{5, 0, 3, 7, 2, 1, 'A'}, {6, 8, 4, 0x12, 0x34, 2, 1, 'A'},
-			{8, 0xff, 0, 0x70, 1, 1, 0x70, 1, 2, 'A'},
+			{8, 0xff, 0, 0x80, 1, 1, 0x80, 1, 2, 'A'},
 			{5, 0, 3, 7, 2}, // UDHL exceeds the field
 			bytes.Repeat([]byte{'A'}, 254), bytes.Repeat([]byte{'A'}, 255),
 		} {
@@ -209,7 +209,7 @@ func TestUDHMessageWireCompatibility(t *testing.T) {
 					gotPayload, err := sm.GetMessageData()
 					require.NoError(t, err)
 					require.True(t, bytes.Equal(payload, gotPayload))
-					require.Equal(t, len(ignored)+sm.UDH().UDHL(), sm.headerLength())
+					require.Equal(t, len(ignored)+sm.UDH().EncodedLen(), sm.headerLength())
 					round := NewBuffer(nil)
 					p.Marshal(round)
 					require.NoError(t, round.Err())
@@ -237,7 +237,7 @@ func TestUDHShortMessageDifferential(t *testing.T) {
 	for udhl := 0; udhl <= 255; udhl++ {
 		for iedl := 0; iedl <= 255; iedl++ {
 			field := make([]byte, 255)
-			field[0], field[1], field[2] = byte(udhl), 0x70, byte(iedl)
+			field[0], field[1], field[2] = byte(udhl), 0x80, byte(iedl)
 			wire := append([]byte{0, 7, 255}, field...)
 			sm := ShortMessage{message: "old"}
 			err := sm.Unmarshal(NewBuffer(wire), true)
@@ -270,13 +270,13 @@ func TestUDHShortMessageDifferential(t *testing.T) {
 
 func TestStandaloneInfoElementLengthDomain(t *testing.T) {
 	for size := 0; size <= 255; size++ {
-		src := append([]byte{0x70, byte(size)}, bytes.Repeat([]byte{0x41}, size)...)
+		src := append([]byte{0x80, byte(size)}, bytes.Repeat([]byte{0x41}, size)...)
 		src = append(src, 0x99)
 		var ie InfoElement
 		n, err := ie.UnmarshalBinary(src)
 		require.NoError(t, err)
 		require.Equal(t, size+2, n)
-		require.Equal(t, byte(0x70), ie.ID)
+		require.Equal(t, byte(0x80), ie.ID)
 		require.Len(t, ie.Data, size)
 		if size > 0 {
 			src[2] = 0x42
@@ -292,9 +292,9 @@ func TestStandaloneInfoElementErrorsLeaveReceiverUnchanged(t *testing.T) {
 	}{
 		{"nil", nil},
 		{"empty", []byte{}},
-		{"missing_length", []byte{0x70}},
-		{"missing_data", []byte{0x70, 1}},
-		{"truncated_data", []byte{0x70, 2, 0x41}},
+		{"missing_length", []byte{0x80}},
+		{"missing_data", []byte{0x80, 1}},
+		{"truncated_data", []byte{0x80, 2, 0x41}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ie := InfoElement{ID: 0x42, Data: []byte{9, 8}}
@@ -308,10 +308,10 @@ func TestStandaloneInfoElementErrorsLeaveReceiverUnchanged(t *testing.T) {
 
 func TestStandaloneInfoElementZeroLengthDataIsNil(t *testing.T) {
 	ie := InfoElement{ID: 0xff, Data: []byte{9}}
-	n, err := ie.UnmarshalBinary([]byte{0x70, 0})
+	n, err := ie.UnmarshalBinary([]byte{0x80, 0})
 	require.NoError(t, err)
 	require.Equal(t, 2, n)
-	require.Equal(t, byte(0x70), ie.ID)
+	require.Equal(t, byte(0x80), ie.ID)
 	require.Nil(t, ie.Data)
 	require.Empty(t, ie.Data)
 }
@@ -323,10 +323,10 @@ func TestFindInfoElementMissing(t *testing.T) {
 	}{
 		{"nil", nil},
 		{"empty", UDH{}},
-		{"nonmatching", UDH{{ID: 0x71, Data: []byte{9}}}},
+		{"nonmatching", UDH{{ID: 0x81, Data: []byte{9}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ie, found := tc.header.FindInfoElement(0x70)
+			ie, found := tc.header.FindInfoElement(0x80)
 			require.False(t, found)
 			require.Nil(t, ie)
 		})

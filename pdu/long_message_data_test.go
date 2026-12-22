@@ -154,7 +154,7 @@ func TestLongMessageDataStagedHeaders(t *testing.T) {
 	}
 	var m ShortMessage
 	// 135-octet staged header plus five concatenation IE octets leaves no data room.
-	require.NoError(t, m.SetUDH(UDH{{ID: 0x70, Data: make([]byte, 132)}}))
+	require.NoError(t, m.SetUDH(UDH{{ID: 0x80, Data: make([]byte, 132)}}))
 	require.NoError(t, m.SetLongMessageDataWithEncoding(make([]byte, 6), data.BINARY8BIT2))
 	parts, err := m.Split()
 	require.ErrorIs(t, err, smpperrors.ErrUDHTooLong)
@@ -187,10 +187,10 @@ func TestLongMessageDataStagedIEOrder(t *testing.T) {
 	var m ShortMessage
 	m.SmDefaultMsgID = 3
 	header := UDH{
-		{ID: 0x70, Data: []byte{0x41}},
+		{ID: 0x80, Data: []byte{0x41}},
 		NewIEConcatMessage(9, 7, 0xaa),
 		rawPortHeader()[0],
-		{ID: 0x71, Data: []byte{0x42}},
+		{ID: 0x81, Data: []byte{0x42}},
 	}
 	require.NoError(t, m.SetUDH(header))
 	require.NoError(t, m.SetLongMessageDataWithEncoding(bytes.Repeat([]byte{0x80}, 269), data.BINARY8BIT2))
@@ -203,7 +203,7 @@ func TestLongMessageDataStagedIEOrder(t *testing.T) {
 		encoded, err := part.UDH().MarshalBinary()
 		require.NoError(t, err)
 		require.Equal(t, byte(17), encoded[0])
-		require.Equal(t, []byte{0x70, 1, 0x41, 5, 4, 0x15, 0x8a, 0x15, 0x8b, 0x71, 1, 0x42}, encoded[6:])
+		require.Equal(t, []byte{0x80, 1, 0x41, 5, 4, 0x15, 0x8a, 0x15, 0x8b, 0x81, 1, 0x42}, encoded[6:])
 	}
 	require.Equal(t, header, m.UDH())
 }
@@ -212,7 +212,7 @@ func TestLongMessageDataWire(t *testing.T) {
 	s := NewSubmitSM().(*SubmitSM)
 	require.NoError(t, s.Message.SetUDH(rawPortHeader()))
 	require.NoError(t, s.Message.SetLongMessageDataWithEncoding(bytes.Repeat([]byte{0x80}, 269), data.BINARY8BIT2))
-	kept := []Field{NewFieldUint16(TagUserMessageReference, 0x1234), NewField(TagMessagePayload, []byte{0x42})}
+	kept := []Field{NewFieldUint16(TagUserMessageReference, 0x1234), NewField(Tag(0x7776), []byte{0x42})}
 	for _, field := range kept {
 		s.AppendOptionalParam(field)
 	}
@@ -247,8 +247,6 @@ func TestLongMessageDataWire(t *testing.T) {
 		require.False(t, seen[got.SequenceNumber])
 		seen[got.SequenceNumber] = true
 	}
-	// This test deliberately checks preservation, not validity of combining
-	// message_payload and short_message (SMPP v3.4 §4.4.1 Table 4-10).
 	require.Len(t, s.OptionalParameters, 5)
 }
 
@@ -287,7 +285,7 @@ func TestLongMessageDataSetterState(t *testing.T) {
 		}
 	}
 	// Header marshal errors must leave all previous state unchanged.
-	m.udHeader = UDH{{ID: 0x70, Data: make([]byte, 256)}}
+	m.udHeader = UDH{{ID: 0x80, Data: make([]byte, 256)}}
 	before := m
 	require.Error(t, m.SetLongMessageDataWithEncoding([]byte{1}, data.ASCII))
 	require.Equal(t, before, m)
@@ -296,7 +294,7 @@ func TestLongMessageDataSetterState(t *testing.T) {
 func TestLongMessageDataReceivedHeaders(t *testing.T) {
 	for _, header := range [][]byte{
 		{6, 5, 4, 0x15, 0x8a, 0x15, 0x8b},
-		{3, 0x70, 2, 0x41}, // bounded header with truncated final IE
+		{3, 0x80, 2, 0x41}, // bounded header with truncated final IE
 		{0},                // received empty header is retained as ignored
 	} {
 		var m ShortMessage
@@ -346,7 +344,7 @@ func TestLongMessageDataShortSetterEquivalence(t *testing.T) {
 	} {
 		for _, header := range []UDH{nil, rawPortHeader()} {
 			t.Run(fmt.Sprintf("%s/header=%t", name, header != nil), func(t *testing.T) {
-				for n := 0; n <= 254-header.UDHL(); n++ {
+				for n := 0; n <= 254-header.EncodedLen(); n++ {
 					var short, long ShortMessage
 					require.NoError(t, short.SetUDH(header))
 					require.NoError(t, long.SetUDH(header))
@@ -467,8 +465,8 @@ func FuzzLongMessageDataSplit(f *testing.F) {
 		enc := []data.Encoding{data.BINARY8BIT1, data.BINARY8BIT2, nil, data.ASCII, data.LATIN1, data.GSM7BIT}[encodingChoice%6]
 		header := []UDH{
 			nil, rawPortHeader(), {NewIEConcatMessage16Bit(9, 7, 0xbeef)},
-			{{ID: 0x70, Data: make([]byte, 132)}},
-			{{ID: 0x70, Data: make([]byte, 131)}},
+			{{ID: 0x80, Data: make([]byte, 132)}},
+			{{ID: 0x80, Data: make([]byte, 131)}},
 			{NewIEConcatMessage16Bit(9, 7, 0xbeef), NewIEConcatMessage(8, 6, 0xaa)},
 			{NewIEConcatMessage(8, 6, 0xaa), NewIEConcatMessage16Bit(9, 7, 0xbeef)},
 		}[headerChoice%7]

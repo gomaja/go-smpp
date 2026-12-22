@@ -19,15 +19,6 @@ type writtenCounterStore interface {
 	WrittenLength(context.Context, uint64) (int, error)
 }
 
-func newCustomCounterContractStore(t *testing.T) writtenCounterStore {
-	t.Helper()
-	store, ok := any(newTestCustomStore(t)).(writtenCounterStore)
-	if !ok {
-		t.Fatal("RequestStore must support WrittenLength for completed application writes")
-	}
-	return store
-}
-
 func assertWrittenCounter(t *testing.T, store writtenCounterStore, owner uint64, want int) {
 	t.Helper()
 	n, err := store.WrittenLength(context.Background(), owner)
@@ -37,7 +28,7 @@ func assertWrittenCounter(t *testing.T, store writtenCounterStore, owner uint64,
 }
 
 func TestCustomStoreWrittenLengthTracksTransitions(t *testing.T) {
-	store := newCustomCounterContractStore(t)
+	store := NewCustomStore()
 	ctx := context.Background()
 	pending := gosmpp.Request{PDU: pdu.NewSubmitSM(), Owner: 101, ID: 103, TimeSent: time.Unix(1, 0)}
 	other := gosmpp.Request{PDU: pdu.NewSubmitSM(), Owner: 107, ID: 109, WrittenAt: time.Unix(2, 0)}
@@ -100,7 +91,7 @@ func TestCustomStoreWrittenLengthTracksTransitions(t *testing.T) {
 }
 
 func TestCustomStoreWrittenLengthHonorsCancellation(t *testing.T) {
-	store := newCustomCounterContractStore(t)
+	store := NewCustomStore()
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	written := gosmpp.Request{PDU: pdu.NewSubmitSM(), Owner: 131, ID: 137, WrittenAt: time.Unix(6, 0)}
@@ -132,7 +123,7 @@ func TestCustomStoreWrittenLengthHonorsCancellation(t *testing.T) {
 }
 
 func TestCustomStoreWrittenLengthHasOneConcurrentTransition(t *testing.T) {
-	store := newCustomCounterContractStore(t)
+	store := NewCustomStore()
 	request := gosmpp.Request{PDU: pdu.NewSubmitSM(), Owner: 149, ID: 151}
 	if err := store.Set(context.Background(), request); err != nil {
 		t.Fatal(err)

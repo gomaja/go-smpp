@@ -1,6 +1,8 @@
 package pdu
 
 import (
+	"fmt"
+
 	"github.com/gomaja/go-smpp/data"
 )
 
@@ -52,27 +54,65 @@ func (c *DeliverSM) GetResponse() PDU {
 	return NewDeliverSMRespFromReq(c)
 }
 
+// ShouldSplit reports whether the message exceeds its single-part budget.
+func (c *DeliverSM) ShouldSplit() bool { return c.Message.ShouldSplit() }
+
+// Split uses the default SplitOptions.
+func (c *DeliverSM) Split() ([]*DeliverSM, error) { return c.SplitWithOptions(SplitOptions{}) }
+
+// SplitWithOptions returns the source when it fits and needs no TLV changes.
+// Rebuilt PDUs
+// have fresh sequence numbers, an independent UDH and no stale SAR tags.
+func (c *DeliverSM) SplitWithOptions(opts SplitOptions) ([]*DeliverSM, error) {
+	// SMPP v3.4 §5.2.12 reserves these message types for reports and notifications.
+	if c.EsmClass&0x3c != 0 {
+		return nil, fmt.Errorf("cannot split a non-user-message deliver_sm")
+	}
+	messages, err := c.splitMessages(&c.Message, opts)
+	if err != nil {
+		return nil, err
+	}
+	if len(messages) == 1 && messages[0] == &c.Message {
+		return []*DeliverSM{c}, nil
+	}
+	parts := make([]*DeliverSM, len(messages))
+	for i, msg := range messages {
+		part := *c
+		part.base = c.baseForSplitPart()
+		part.Message = *msg
+		if len(msg.udHeader) > 0 {
+			part.EsmClass |= data.SM_UDH_GSM
+		}
+		parts[i] = &part
+	}
+	return parts, nil
+}
+
 // Marshal implements PDU interface.
 // SMPP v3.4 §4.6.1 Table 4-18; nonempty times follow the
 // documented SMPP v5 §4.3.1.1 Table 4-22 interoperability tolerance.
 func (c *DeliverSM) Marshal(b *ByteBuffer) {
-	c.base.marshal(b, func(b *ByteBuffer) {
+	// Keep the derived CommandLength local for concurrent Marshal calls.
+	frame := c.base
+	frame.marshal(b, func(b *ByteBuffer) {
 		b.Grow(len(c.ServiceType) + len(c.ScheduleDeliveryTime) + len(c.ValidityPeriod) + 10)
 
 		_ = b.WriteCString(c.ServiceType)
 		c.SourceAddr.Marshal(b)
 		c.DestAddr.Marshal(b)
-		if c.Message.udHeader.hasNationalLanguage() {
-			c.EsmClass |= data.SM_UDH_GSM
+		// SMPP v3.4 §5.2.12 and TS 23.040 §9.2.3.24.
+		esmClass := c.EsmClass
+		if len(c.Message.udHeader) > 0 || len(c.Message.ignoredUDH) > 0 {
+			esmClass |= data.SM_UDH_GSM
 		}
-		_ = b.WriteByte(c.EsmClass)
+		_ = b.WriteByte(esmClass)
 		_ = b.WriteByte(c.ProtocolID)
 		_ = b.WriteByte(c.PriorityFlag)
 		_ = b.WriteCString(c.ScheduleDeliveryTime)
 		_ = b.WriteCString(c.ValidityPeriod)
 		_ = b.WriteByte(c.RegisteredDelivery)
 		_ = b.WriteByte(c.ReplaceIfPresentFlag)
-		if err := c.Message.validateUDHI(c.EsmClass&data.SM_UDH_GSM != 0); err != nil {
+		if err := c.Message.validateUDHI(esmClass&data.SM_UDH_GSM != 0); err != nil {
 			b.setError(err)
 			return
 		}

@@ -128,14 +128,14 @@ func TestClientDrainAcceptedResponse(t *testing.T) {
 					_, err := peer.Write(wire)
 					require.NoError(t, err)
 					waitSignal(t, persisted)
+					// Let the reply take the writer lock before closing. Its
+					// deadline must survive shutdown and the shorter unbind limit.
+					require.IsType(t, &pdu.SubmitSM{}, readPacket(t, peer))
+					synctest.Wait()
 					if !peerClose {
 						go func() { _ = s.Close() }()
 						waitSignal(t, s.bound().out.stopped)
 					}
-					// Release the writer lock, then block the reply itself past
-					// the shorter deadline reserved for terminal traffic.
-					require.IsType(t, &pdu.SubmitSM{}, readPacket(t, peer))
-					synctest.Wait()
 					time.Sleep(2 * unbindWriteTimeout)
 					ack := readPacket(t, peer)
 					require.IsType(t, req.GetResponse(), ack)
@@ -153,6 +153,42 @@ func TestClientDrainAcceptedResponse(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestClientDrainInterruptsBlockedSubmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		accepted, release := make(chan struct{}), make(chan struct{})
+		failed := make(chan error, 2)
+		s, peer := testClient(t, Settings{
+			OnAllPDU: func(p pdu.PDU) (pdu.PDU, bool) {
+				close(accepted)
+				<-release
+				return p.GetResponse(), false
+			},
+			OnSubmitError: func(_ pdu.PDU, err error) { failed <- err },
+		})
+		require.NoError(t, s.Submit(pdu.NewSubmitSM()))
+		synctest.Wait()
+		require.Zero(t, s.Stats().QueueDepth)
+		req := pdu.NewDeliverSM()
+		writeWire(t, peer, req)
+		<-accepted
+		done := make(chan error, 1)
+		go func() { done <- s.Close() }()
+		<-s.bound().out.stopped
+		synctest.Wait()
+		close(release)
+		// The peer has not read any application bytes. The accepted
+		// reply must be the first complete frame, followed by unbind.
+		require.Len(t, failed, 1)
+		require.ErrorIs(t, <-failed, ErrConnectionClosing)
+		reply := readPacket(t, peer)
+		require.IsType(t, &pdu.DeliverSMResp{}, reply)
+		require.Equal(t, req.GetSequenceNumber(), reply.GetSequenceNumber())
+		require.IsType(t, &pdu.Unbind{}, readPacket(t, peer))
+		require.NoError(t, <-done)
+		assertConnectionClosed(t, peer)
+	})
 }
 
 func TestClientDrainFromPersistedCallback(t *testing.T) {
@@ -214,6 +250,11 @@ func TestKeepaliveBoundsStalledWrite(t *testing.T) {
 				select {
 				case <-s.Done():
 					require.ErrorIs(t, s.ClosedErr(), ErrKeepaliveTimeout)
+					if app {
+						require.Zero(t, s.Stats().EnquireTimeouts)
+					} else {
+						require.EqualValues(t, 1, s.Stats().EnquireTimeouts)
+					}
 				case <-time.After(3 * time.Second):
 					t.Fatal("writer still blocked after keepalive deadline")
 				}

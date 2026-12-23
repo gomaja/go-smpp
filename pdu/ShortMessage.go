@@ -462,15 +462,24 @@ func (c *ShortMessage) validateUDHI(udhi bool) error {
 	if len(header) > 0 {
 		return nil
 	}
-	return validateUDHI(c.messageData, "short_message")
-}
-
-// TS 23.040 §9.2.3.24: UDHL must fit the complete user-data field.
-func validateUDHI(payload []byte, field string) error {
-	if len(payload) > 0 && 1+int(payload[0]) > len(payload) {
-		return fmt.Errorf("declared UDH exceeds %s", field)
+	if len(c.messageData) > 0 && 1+int(c.messageData[0]) > len(c.messageData) {
+		return fmt.Errorf("declared UDH exceeds short_message")
 	}
 	return nil
+}
+
+func (c *ShortMessage) validateSemanticUDHI(udhi bool) error {
+	if !udhi {
+		return nil
+	}
+	header, err := c.headerBytes()
+	if err != nil {
+		return err
+	}
+	if len(header) > 0 {
+		return nil
+	}
+	return validateRawUDH(c.messageData, "short_message")
 }
 
 func packedGSMAlphabet(enc data.Encoding) bool {

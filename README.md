@@ -216,7 +216,9 @@ accepted inbound request finish its callback and bounded reply write.
 It then attempts unbind (SMPP v3.4 §4.2) with a 50-millisecond write deadline.
 A pipelined peer unbind also follows the preceding acknowledgement.
 Use `Session.Abort()` to interrupt the transport immediately, including
-during a drain. Both calls join workers and callbacks, including `OnClosed`.
+during a drain. External calls to either method join workers and callbacks,
+including `OnClosed`; callback-origin calls and wait-cycle escapes initiate
+shutdown and return.
 Raw unbind through submission and request APIs returns `ErrUnbindRequiresClose`.
 
 Close skips unbind when an application write is still active or
@@ -918,7 +920,7 @@ the declared header length in both `short_message` and `message_payload`.
 When segmenting, `SubmitSM.Split` and `DeliverSM.Split` move port TLVs into
 a 16-bit application port IE on every part (TS 23.040 §9.2.3.24.4).
 A missing port becomes zero. A conflicting port IE is an error. With an
-8-bit concatenation reference and no other IEs, each part holds 146 GSM
+8-bit concatenation reference and a 16-bit application-port IE, each part holds 146 GSM
 septets. `ShortMessage.PlanSegments` sees only the staged header, so include
 the port IE when planning a part count separately.
 

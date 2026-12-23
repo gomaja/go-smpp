@@ -212,7 +212,7 @@ func (v *validator) times(schedule, validity string, maximum int) {
 func (v *validator) message(m ShortMessage, esm byte) {
 	v.udhi = m.effectiveEsmClass(esm)&data.SM_UDH_GSM != 0
 	if v.profile != ValidationProfileMaxima {
-		if err := m.validateUDHI(v.udhi); err != nil {
+		if err := m.validateSemanticUDHI(v.udhi); err != nil {
 			v.reject("short_message", data.ESME_RINVMSGLEN, err)
 		}
 	}

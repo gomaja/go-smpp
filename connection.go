@@ -26,6 +26,8 @@ type Connection struct {
 	reader         *bufio.Reader
 	readerOnce     sync.Once
 	writeMu        sync.Mutex
+	deadlineMu     sync.Mutex
+	appWriting     bool
 	closeOnce      sync.Once
 	closeErr       error
 	closing        atomic.Bool
@@ -90,6 +92,14 @@ func (c *Connection) writePDUWithTimeout(p pdu.PDU, timeout time.Duration) (int,
 	return c.writeFrameWithTimeout(frame, timeout, nil)
 }
 
+func (c *Connection) interruptApplicationWrite() {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if c.appWriting {
+		_ = c.conn.SetWriteDeadline(time.Now())
+	}
+}
+
 func (c *Connection) writeFrameWithTimeout(frame []byte, timeout time.Duration, begin func() bool) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -100,11 +110,26 @@ func (c *Connection) writeFrameWithTimeout(frame []byte, timeout time.Duration, 
 	if timeout > 0 {
 		deadline = time.Now().Add(timeout)
 	}
-	if err := c.conn.SetWriteDeadline(deadline); err != nil {
+	c.deadlineMu.Lock()
+	err := c.conn.SetWriteDeadline(deadline)
+	if err != nil {
+		c.deadlineMu.Unlock()
 		return 0, err
 	}
 	if begin != nil && !begin() {
+		c.deadlineMu.Unlock()
 		return 0, &completedRequestError{ErrConnectionClosing}
+	}
+	if begin != nil {
+		c.appWriting = true
+	}
+	c.deadlineMu.Unlock()
+	if begin != nil {
+		defer func() {
+			c.deadlineMu.Lock()
+			c.appWriting = false
+			c.deadlineMu.Unlock()
+		}()
 	}
 	n, err := c.writeFrame(frame)
 	// A reply watchdog may interrupt an active delivery at the same instant
@@ -172,7 +197,10 @@ func (c *Connection) writeFinalFrame(frame []byte, timeout time.Duration) (int, 
 	if timeout > 0 {
 		deadline = time.Now().Add(timeout)
 	}
-	if err := c.conn.SetWriteDeadline(deadline); err != nil {
+	c.deadlineMu.Lock()
+	err := c.conn.SetWriteDeadline(deadline)
+	c.deadlineMu.Unlock()
+	if err != nil {
 		return 0, err
 	}
 	return c.writeFrame(frame)

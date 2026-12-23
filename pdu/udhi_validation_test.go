@@ -36,6 +36,23 @@ func TestDeclaredUDHValidation(t *testing.T) {
 	}
 }
 
+func TestRawShortMessageUDHInformationElements(t *testing.T) {
+	p := NewSubmitSM().(*SubmitSM)
+	// The second IE claims two bytes, but only one is inside UDHL.
+	raw := []byte{6, 0x80, 1, 'A', 0x81, 2, 'B', 'C'}
+	require.NoError(t, p.Message.SetMessageDataWithEncoding(raw, data.GSM7BIT))
+	require.NoError(t, Validate(p))
+	p.EsmClass = data.SM_UDH_GSM
+	require.NoError(t, ValidateMaxima(p))
+	for _, profile := range []ValidationProfile{ValidationProfileV34, ValidationProfileV5Compat} {
+		var e *ValidationError
+		require.ErrorAs(t, ValidateWith(p, profile), &e)
+		require.Equal(t, "short_message", e.Field)
+		require.Equal(t, data.ESME_RINVMSGLEN, e.Status)
+		require.ErrorContains(t, e, "malformed user data header")
+	}
+}
+
 func TestUDHIExcludesPortsAndSAR(t *testing.T) {
 	for _, fields := range [][]Field{
 		{NewFieldUint16(TagSourcePort, 1)},

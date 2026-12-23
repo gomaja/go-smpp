@@ -37,12 +37,15 @@ var fixedTLVs = map[Tag]struct {
 	TagCongestionState:    {"congestion_state", 1},
 }
 
-func validatePayloadUDH(payload []byte) error {
-	if err := validateUDHI(payload, "message_payload"); err != nil || len(payload) == 0 {
-		return err
+// TS 23.040 §9.2.3.24. UDHL must fit the field and the IEs must
+// fill it exactly. The decoder ignores a malformed nonempty header.
+func validateRawUDH(payload []byte, field string) error {
+	if len(payload) == 0 {
+		return nil
 	}
-	// TS 23.040 §9.2.3.24. As for short_message, a nonempty UDH
-	// ignored by the decoder has an IE that does not fit within UDHL.
+	if 1+int(payload[0]) > len(payload) {
+		return fmt.Errorf("declared UDH exceeds %s", field)
+	}
 	var header tpdu.UserDataHeader
 	n, err := header.UnmarshalBinary(payload)
 	if err != nil {
@@ -65,7 +68,7 @@ func (v *validator) optional(p PDU) {
 				v.reject("message_payload", data.ESME_ROPTPARNOTALLWD, errors.New("short_message and message_payload are mutually exclusive"))
 			} else if v.udhi {
 				// SMPP v3.4 §5.2.12 and v5 §4.7.12 also cover message_payload.
-				if err := validatePayloadUDH(f.Data); err != nil {
+				if err := validateRawUDH(f.Data, "message_payload"); err != nil {
 					v.reject("message_payload", data.ESME_RINVMSGLEN, err)
 				}
 			}

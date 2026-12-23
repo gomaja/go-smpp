@@ -573,7 +573,6 @@ func (t *transmittable) writeFrame(frame []byte, begin func() bool) (int, error)
 	n, err := t.conn.writeFrameWithTimeout(frame, limit, begin)
 	if guard && err != nil && !t.stopping() {
 		if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
-			t.settings.metrics.EnquireTimeouts.Add(1)
 			err = errors.Join(ErrKeepaliveTimeout, err)
 			t.setCause(err)
 		}
@@ -644,6 +643,9 @@ func (t *transmittable) keepalive(now time.Time) bool {
 	var wrote int
 	if err == nil {
 		wrote, err = t.writeFrame(frame, func() bool { return !t.stopping() })
+		if errors.Is(err, ErrKeepaliveTimeout) {
+			t.settings.metrics.EnquireTimeouts.Add(1)
+		}
 	}
 	at := time.Now()
 	if t.stopping() && errors.Is(err, ErrConnectionClosing) {

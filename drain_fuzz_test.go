@@ -22,6 +22,7 @@ func FuzzBoundSessionDrain(f *testing.F) {
 	f.Fuzz(func(t *testing.T, ops []byte, mode byte) {
 		synctest.Test(t, func(t *testing.T) {
 			cfg := lifecycleSettings()
+			cfg.ReadBufferSize = 16 // Do not rely on read-ahead across PDU boundaries.
 			cfg.PduExpireTimeOut = time.Second
 			cfg.ExpireCheckTimer = time.Hour
 			var matches, late, expired int
@@ -88,14 +89,18 @@ func FuzzBoundSessionDrain(f *testing.F) {
 			delivery, unbind := pdu.NewDeliverSM(), pdu.NewUnbind()
 			delivery.SetSequenceNumber(72)
 			unbind.SetSequenceNumber(73)
-			raw := receiveLifecycleMarshal(t, delivery)
-			remote := mode&1 != 0
-			if remote {
-				raw = append(raw, receiveLifecycleMarshal(t, unbind)...)
-			}
-			_, err := peer.Write(raw)
-			require.NoError(t, err)
+			writeWire(t, peer, delivery)
 			<-persisted
+			remote := mode&1 != 0
+			var sent chan error
+			if remote {
+				raw := receiveLifecycleMarshal(t, unbind)
+				sent = make(chan error, 1)
+				go func() {
+					_, err := peer.Write(raw)
+					sent <- err
+				}()
+			}
 			if mode&2 != 0 {
 				close(release)
 				synctest.Wait()
@@ -113,6 +118,9 @@ func FuzzBoundSessionDrain(f *testing.F) {
 			r := readPacket(t, peer)
 			require.IsType(t, &pdu.DeliverSMResp{}, r)
 			require.Equal(t, int32(72), r.GetSequenceNumber())
+			if remote {
+				require.NoError(t, <-sent)
+			}
 			if simultaneous {
 				// Both shutdowns are in progress. Hold the accepted peer
 				// request until local Close is waiting for its reply.

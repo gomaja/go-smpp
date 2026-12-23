@@ -253,6 +253,8 @@ func (t *transceivable) stop(state State) {
 		t.out.halt(t.out.terminalError())
 		if drained == nil {
 			t.closeTransport(state)
+		} else {
+			t.conn.interruptApplicationWrite()
 		}
 		go func() {
 			defer close(t.done)

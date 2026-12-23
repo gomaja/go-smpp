@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/gomaja/go-smpp/data"
+	"github.com/gomaja/go-sms/encoding/tpdu"
 )
 
 // ValidationProfile selects opt-in checks. V5Compat permits deliver_sm
@@ -36,6 +37,26 @@ var fixedTLVs = map[Tag]struct {
 	TagCongestionState:    {"congestion_state", 1},
 }
 
+// TS 23.040 §9.2.3.24. UDHL must fit the field and the IEs must
+// fill it exactly. The decoder ignores a malformed nonempty header.
+func validateRawUDH(payload []byte, field string) error {
+	if len(payload) == 0 {
+		return nil
+	}
+	if 1+int(payload[0]) > len(payload) {
+		return fmt.Errorf("declared UDH exceeds %s", field)
+	}
+	var header tpdu.UserDataHeader
+	n, err := header.UnmarshalBinary(payload)
+	if err != nil {
+		return err
+	}
+	if n > 1 && len(header) == 0 {
+		return errors.New("malformed user data header")
+	}
+	return nil
+}
+
 func (v *validator) optional(p PDU) {
 	fields := p.GetOptionalParameters()
 	var hasSAR bool
@@ -45,6 +66,11 @@ func (v *validator) optional(p PDU) {
 			// SMPP v3.4 §§4.4.1, 4.6.1 and 5.3.2.32 require sm_length=0.
 			if v.hasShortMessage {
 				v.reject("message_payload", data.ESME_ROPTPARNOTALLWD, errors.New("short_message and message_payload are mutually exclusive"))
+			} else if v.udhi {
+				// SMPP v3.4 §5.2.12 and v5 §4.7.12 also cover message_payload.
+				if err := validateRawUDH(f.Data, "message_payload"); err != nil {
+					v.reject("message_payload", data.ESME_RINVMSGLEN, err)
+				}
 			}
 		case TagSarMsgRefNum, TagSarTotalSegments, TagSarSegmentSeqnum:
 			hasSAR = true
@@ -67,6 +93,14 @@ func (v *validator) optional(p PDU) {
 		spec, known := fixedTLVs[f.Tag]
 		if !known {
 			continue
+		}
+		// SMPP v3.4 §5.2.12 and v5 §4.7.12. On GSM, UDH carries
+		// concatenation and port addressing instead of these TLVs.
+		if v.udhi {
+			switch f.Tag {
+			case TagSourcePort, TagDestinationPort, TagSarMsgRefNum, TagSarTotalSegments, TagSarSegmentSeqnum:
+				v.reject(spec.name, data.ESME_ROPTPARNOTALLWD, errors.New("TLV incompatible with GSM UDHI"))
+			}
 		}
 		if len(f.Data) != spec.size {
 			v.reject(spec.name, data.ESME_RINVPARLEN, fmt.Errorf("expected %d octets, got %d", spec.size, len(f.Data)))

@@ -133,6 +133,79 @@ func TestTransactionResponseCorrelation(t *testing.T) {
 	}
 }
 
+func TestCallbackRequestCannotReuseSequence(t *testing.T) {
+	for _, window := range []bool{false, true} {
+		for _, cancelled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("window=%t/cancelled=%t", window, cancelled), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					duplicate := pdu.NewSubmitSM()
+					duplicate.SetSequenceNumber(71)
+					callback := func(pdu.PDU) (pdu.PDU, bool) { return duplicate, false }
+					cfg := Settings{OnAllPDU: callback}
+					if window {
+						cfg = lifecycleSettings()
+						cfg.OnReceivedPduRequest = callback
+					}
+					failed := make(chan error, 1)
+					cfg.OnSubmitError = func(_ pdu.PDU, err error) { failed <- err }
+					s, peer := testClient(t, cfg)
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					req := pdu.NewSubmitSM()
+					req.SetSequenceNumber(71)
+					done := asyncRequest(ctx, s.bound(), req)
+					original := readPacket(t, peer)
+					require.EqualValues(t, 71, original.GetSequenceNumber())
+					synctest.Wait()
+					if cancelled {
+						cancel()
+						requireOutcome(t, awaitResult(t, done), OutcomeCancelledAfterWrite, true)
+					}
+
+					inbound := pdu.NewDeliverSM()
+					inbound.SetSequenceNumber(72)
+					writeWire(t, peer, inbound)
+					reply := readPacket(t, peer)
+					require.IsType(t, &pdu.DeliverSMResp{}, reply)
+					require.EqualValues(t, 72, reply.GetSequenceNumber())
+					require.Equal(t, data.ESME_RSYSERR, reply.GetHeader().CommandStatus)
+					require.Len(t, failed, 1)
+					require.ErrorIs(t, <-failed, pdu.ErrInvalidPDU)
+					require.ErrorIs(t, s.TrySubmit(duplicate), ErrSequenceInUse)
+
+					writeWire(t, peer, original.GetResponse())
+					synctest.Wait()
+					if !cancelled {
+						require.NoError(t, awaitResult(t, done).err)
+					}
+					require.NoError(t, s.TrySubmit(duplicate))
+					require.EqualValues(t, 71, readPacket(t, peer).GetSequenceNumber())
+				})
+			})
+		}
+	}
+}
+
+type requestAsReply struct{ pdu.PDU }
+
+func (r requestAsReply) Marshal(b *pdu.ByteBuffer) {
+	req := pdu.NewEnquireLink()
+	req.SetSequenceNumber(r.GetSequenceNumber())
+	req.Marshal(b)
+}
+
+func TestCallbackCannotEncodeRequestAsReply(t *testing.T) {
+	_, peer := testClient(t, Settings{OnAllPDU: func(p pdu.PDU) (pdu.PDU, bool) {
+		return requestAsReply{p.GetResponse()}, false
+	}})
+	req := pdu.NewDeliverSM()
+	writeWire(t, peer, req)
+	reply := readPacket(t, peer)
+	require.IsType(t, &pdu.DeliverSMResp{}, reply)
+	require.Equal(t, req.GetSequenceNumber(), reply.GetSequenceNumber())
+	require.Equal(t, data.ESME_RSYSERR, reply.GetHeader().CommandStatus)
+}
+
 func TestWindowWrongCommandThenMatchingResponse(t *testing.T) {
 	cfg := lifecycleSettings()
 	completed := make(chan Response, 1)
@@ -209,13 +282,14 @@ func TestRequestRejectionAndCallbackGuard(t *testing.T) {
 	_, err = s.Request(t.Context(), invalid)
 	requireOutcome(t, transactionResult{err: err}, OutcomeEncodeError, false)
 	writeWire(t, peer, pdu.NewEnquireLink())
+	// OnPDU reports actual write completion, so let the pipe consume the reply.
+	require.Equal(t, data.ENQUIRE_LINK_RESP, readPacket(t, peer).GetHeader().CommandID)
 	select {
 	case err := <-callback:
 		require.ErrorIs(t, err, ErrWouldDeadlock)
 	case <-time.After(time.Second):
 		t.Fatal("callback blocked")
 	}
-	require.Equal(t, data.ENQUIRE_LINK_RESP, readPacket(t, peer).GetHeader().CommandID)
 }
 
 type delayedMarkStore struct {

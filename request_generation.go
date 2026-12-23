@@ -2,7 +2,6 @@ package gosmpp
 
 import (
 	"cmp"
-	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -57,6 +56,7 @@ type requestLineage struct {
 	id             uint64
 	managed        bool
 	closed         atomic.Bool
+	retired        map[*retiredStore]int // generation counts, guarded by retiredStores
 	orphaned       atomic.Bool
 	orphans        atomic.Int64
 	repairs        atomic.Int64
@@ -112,7 +112,18 @@ func (l *requestLineage) discarded(request Request) bool {
 	return exists && sequence == request.GetSequenceNumber() && request.Lineage == l.id
 }
 
-func (l *requestLineage) markLineageClosed() { l.closed.Store(true) }
+// Publish each lineage once per store, regardless of its rebind count.
+// Retirement, final close and removal serialize on the same index lock.
+func (l *requestLineage) markLineageClosed() {
+	retiredStores.Lock()
+	defer retiredStores.Unlock()
+	if l.closed.Swap(true) {
+		return
+	}
+	for store := range l.retired {
+		store.closed[l] = struct{}{}
+	}
+}
 
 type ownedRequest struct {
 	transaction
@@ -125,7 +136,6 @@ type ownedRequest struct {
 type requestOwnerState struct {
 	bySequence      map[int32]uint64
 	asyncPending    map[int32]asyncReservation
-	asyncOrder      list.List
 	metrics         *metrics
 	probe           int32
 	probeAt         time.Time
@@ -173,15 +183,15 @@ func (t *transmittable) rememberRequest(request Request) error {
 	s := t.ownerState
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.sequenceFull() {
+		return ErrSequenceExhausted
+	}
 	return s.rememberLocked(request, nil, true)
 }
 
-func (t *transmittable) beginTransmission(request Request) bool {
-	s := t.ownerState
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *requestOwnerState) beginTransmissionLocked(request Request) bool {
 	current, ok := s.requests[request.ID]
-	if !ok || current.completed || current.uncertain || atomic.LoadInt32(&t.aliveState) != Alive {
+	if !ok || current.completed || current.uncertain || !s.alive {
 		return false
 	}
 	current.phase = transmitting
@@ -203,6 +213,11 @@ func abandonRequest(request Request) {
 	if !ok {
 		s.mu.Unlock()
 		return
+	}
+	// A superseded enquiry may still have an outstanding response
+	// even if its backend deletion failed (SMPP v3.4 §§4.11, 5.1.4).
+	if s.alive && current.transmitting && !current.WrittenAt.IsZero() && current.Expected != 0 {
+		s.beginAsyncLocked(current.Request, true)
 	}
 	s.lineage.rememberDiscarded(current.Request)
 	s.lineage.mu.Lock()
@@ -285,6 +300,10 @@ func forgetRequest(request Request) bool {
 // Missing rows settle only non-transmitting identities. Checking and removing
 // under the owner lock also keeps a concurrent abandonment marker enumerable.
 func settleRequest(request Request, removed bool) bool {
+	return settleReservation(request, removed, false)
+}
+
+func settleReservation(request Request, removed, expired bool) bool {
 	value, ok := liveRequestOwners.Load(request.Owner)
 	if !ok {
 		return removed && request.Owner == 0
@@ -305,7 +324,13 @@ func settleRequest(request Request, removed bool) bool {
 	if !current.completed && !current.uncertain {
 		s.metrics.RequestsOutstanding.Add(-1)
 	}
-	s.releaseSequence(current.Request)
+	// SMPP v3.4 §5.1.4. Transfer a transmitted timeout to the late
+	// response table in the very same critical section as the winning claim.
+	if expired && removed && s.alive && current.transmitting && current.Expected != 0 {
+		s.beginAsyncLocked(current.Request, true)
+	} else {
+		s.releaseSequence(current.Request)
+	}
 	delete(s.requests, request.ID)
 	if _, loaded := s.lineage.abandoned.LoadAndDelete(request.ID); loaded {
 		s.metrics.PendingRepairs.Add(-1)
@@ -333,6 +358,7 @@ func settleRequest(request Request, removed bool) bool {
 			s.lineage.orphaned.Store(false)
 		}
 		if len(s.requests) == 0 {
+			unindexRetired(s.store, request.Owner)
 			liveRequestOwners.Delete(request.Owner)
 		}
 	}
@@ -396,10 +422,10 @@ func (t *transmittable) retireRequestOwner() {
 	defer s.mu.Unlock()
 	s.alive = false
 	s.asyncPending = nil
-	s.asyncOrder.Init()
 	if len(s.requests) == 0 {
 		liveRequestOwners.Delete(t.owner)
 	} else {
+		indexRetired(s.store, t.owner, t.lineage)
 		t.lineage.orphans.Add(int64(len(s.requests)))
 		t.lineage.orphaned.Store(true)
 	}
@@ -457,13 +483,12 @@ func (t *transmittable) deleteRequest(request Request) (bool, error) {
 
 func (t *transmittable) deleteRequestContext(ctx context.Context, request Request) (bool, error) {
 	removed, err := t.requestStore.Delete(ctx, request)
-	if err == nil {
-		claimed := settleRequest(request, removed)
-		if removed && !claimed {
-			removed = false
-		}
+	if err != nil {
+		return false, err
 	}
-	return removed, err
+	// Completion belongs to the local claimant. An absent backend row
+	// can still settle an unsent request and release its permit.
+	return settleRequest(request, removed), nil
 }
 
 const cleanupParallelism = 8
@@ -525,37 +550,127 @@ func (t *transmittable) cleanupListedRequest(ctx context.Context, request Reques
 	return result
 }
 
-// A finally closed owner with retained identities supplies the shared-store
-// cleanup hint. Reuse its registry entry until cleanup settles the last ID.
+// Index only generations with outstanding cleanup. A healthy writer
+// checks its own store without visiting any active owner. Non-comparable
+// decorators have no safe cross-session identity and use lineage recovery.
+type retiredStore struct {
+	owners map[uint64]*requestLineage
+	closed map[*requestLineage]struct{}
+}
+
+var retiredStores = struct {
+	sync.RWMutex
+	stores map[RequestStore]*retiredStore
+}{stores: make(map[RequestStore]*retiredStore)}
+
+func indexRetired(store RequestStore, owner uint64, lineage *requestLineage) {
+	if !sameRequestStore(store, store) {
+		return
+	}
+	retiredStores.Lock()
+	defer retiredStores.Unlock()
+	index := retiredStores.stores[store]
+	if index == nil {
+		index = &retiredStore{owners: make(map[uint64]*requestLineage), closed: make(map[*requestLineage]struct{})}
+		retiredStores.stores[store] = index
+	}
+	if index.owners[owner] != nil {
+		return
+	}
+	index.owners[owner] = lineage
+	if lineage.retired == nil {
+		lineage.retired = make(map[*retiredStore]int)
+	}
+	lineage.retired[index]++
+	if lineage.closed.Load() {
+		index.closed[lineage] = struct{}{}
+	}
+}
+
+func unindexRetired(store RequestStore, owner uint64) {
+	if !sameRequestStore(store, store) {
+		return
+	}
+	retiredStores.Lock()
+	defer retiredStores.Unlock()
+	index := retiredStores.stores[store]
+	if index == nil {
+		return
+	}
+	lineage := index.owners[owner]
+	if lineage == nil {
+		return
+	}
+	delete(index.owners, owner)
+	lineage.retired[index]--
+	if lineage.retired[index] == 0 {
+		delete(lineage.retired, index)
+		delete(index.closed, lineage)
+	}
+	if len(index.owners) == 0 {
+		delete(retiredStores.stores, store)
+	}
+}
+
 func (t *transmittable) pendingStoreCleanup() bool {
-	pending := false
-	liveRequestOwners.Range(func(_, value any) bool {
-		state := value.(*requestOwnerState)
-		state.mu.Lock()
-		pending = !state.alive && state.lineage.closed.Load() && len(state.requests) != 0 && sameRequestStore(state.store, t.requestStore)
-		state.mu.Unlock()
-		return !pending
-	})
-	return pending
+	if !t.indexedStore {
+		return false
+	}
+	retiredStores.RLock()
+	defer retiredStores.RUnlock()
+	index := retiredStores.stores[t.requestStore]
+	return index != nil && len(index.closed) != 0
 }
 
 func (t *transmittable) closedStoreLineages() []*requestLineage {
-	visited := map[*requestLineage]bool{t.lineage: true}
+	if !t.indexedStore {
+		return nil
+	}
 	var lineages []*requestLineage
-	liveRequestOwners.Range(func(_, value any) bool {
-		state := value.(*requestOwnerState)
-		state.mu.Lock()
-		lineage := state.lineage
-		eligible := !state.alive && lineage.closed.Load() && sameRequestStore(state.store, t.requestStore)
-		state.mu.Unlock()
-		if eligible && !visited[lineage] {
-			visited[lineage] = true
-			lineages = append(lineages, lineage)
+	retiredStores.RLock()
+	if index := retiredStores.stores[t.requestStore]; index != nil {
+		for l := range index.closed {
+			if l != t.lineage {
+				lineages = append(lineages, l)
+			}
 		}
-		return true
-	})
+	}
+	retiredStores.RUnlock()
 	slices.SortFunc(lineages, func(a, b *requestLineage) int { return cmp.Compare(a.id, b.id) })
 	return lineages
+}
+
+// No later session can recover a private store. All generation workers
+// have joined, so settle the local identities outside the backend budget.
+func releasePrivateStore(store DefaultStore) {
+	_ = store.Clear(context.Background())
+	retiredStores.Lock()
+	index := retiredStores.stores[store]
+	if index == nil {
+		retiredStores.Unlock()
+		return
+	}
+	delete(retiredStores.stores, store)
+	for _, lineage := range index.owners {
+		delete(lineage.retired, index)
+	}
+	retiredStores.Unlock()
+	for owner := range index.owners {
+		value, ok := liveRequestOwners.Load(owner)
+		if !ok {
+			continue
+		}
+		s := value.(*requestOwnerState)
+		s.mu.Lock()
+		pending := make([]Request, 0, len(s.requests))
+		for _, cur := range s.requests {
+			pending = append(pending, cur.Request)
+		}
+		s.mu.Unlock()
+		for _, r := range pending {
+			forgetRequest(r)
+		}
+	}
 }
 
 // One asynchronous scan can run at a time. Full-window traffic without an orphan

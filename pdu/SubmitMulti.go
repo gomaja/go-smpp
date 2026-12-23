@@ -67,10 +67,7 @@ func (c *SubmitMulti) Marshal(b *ByteBuffer) {
 		c.SourceAddr.Marshal(b)
 		_ = c.DestAddrs.Marshal(b)
 		// SMPP v3.4 §5.2.12 and TS 23.040 §9.2.3.24.
-		esmClass := c.EsmClass
-		if len(c.Message.udHeader) > 0 || len(c.Message.ignoredUDH) > 0 {
-			esmClass |= data.SM_UDH_GSM
-		}
+		esmClass := c.Message.effectiveEsmClass(c.EsmClass)
 		_ = b.WriteByte(esmClass)
 		_ = b.WriteByte(c.ProtocolID)
 		_ = b.WriteByte(c.PriorityFlag)

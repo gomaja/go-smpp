@@ -96,7 +96,11 @@ func TestDataAndDeliverResponseTrailingCStringTolerance(t *testing.T) {
 				encoded := NewBuffer(nil)
 				p.Marshal(encoded)
 				require.NoError(t, encoded.Err())
-				require.Equal(t, append([]byte(text), 0), encoded.Bytes()[16:])
+				if status == data.ESME_ROK {
+					require.Equal(t, append([]byte(text), 0), encoded.Bytes()[16:])
+				} else {
+					require.Equal(t, 16, encoded.Len())
+				}
 			}
 		}
 		_, err := Parse(bytes.NewReader(decodeTestFrame(id, []byte{'A', 0, 4, 0})))

@@ -3,6 +3,7 @@ package gosmpp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -174,7 +175,7 @@ func TestRequestRejectsResponseBit(t *testing.T) {
 		go func() { resp, err := request(t.Context(), msg); done <- transactionResult{resp, err} }()
 		requireOutcome(t, awaitResult(t, done), OutcomeRejected, false)
 	}
-	_, err := client.bound().out.submit(t.Context(), msg, submitChecked, make(chan transactionResult, 1), nil)
+	_, err := client.bound().out.submit(t.Context(), msg, submitChecked, make(chan transactionResult, 1))
 	require.Error(t, err)
 	require.Zero(t, client.Stats().RequestsOutstanding)
 }
@@ -321,25 +322,63 @@ func TestNilSubmissions(t *testing.T) {
 	}
 }
 
-// Out-of-order completions and reuse must not leave stale FIFO entries.
-func TestAsyncPendingEviction(t *testing.T) {
-	s := &requestOwnerState{permits: make(chan struct{}, 1)}
-	add := func(n int32) {
-		p := pdu.NewEnquireLink()
-		p.SetSequenceNumber(n)
-		s.beginAsync(Request{PDU: p, Expected: data.ENQUIRE_LINK_RESP, ID: uint64(n)})
+// Publish a tracked write directly in ledger tests.
+func (t *transmittable) beginTransmission(r Request) bool {
+	s := t.ownerState
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !t.stopping() && s.beginTransmissionLocked(r)
+}
+
+// Reserve the last slot before expiry. Even already admitted work must
+// have room to transfer to the late-response table without eviction.
+func TestExpiredSequenceCapacity(t *testing.T) {
+	for _, window := range []int{1, 1025} {
+		cfg := lifecycleSettings()
+		cfg.MaxWindowSize = window
+		w := newTransmittable(nil, cfg, NewDefaultStore())
+		w.trackRequestOwner()
+		t.Cleanup(w.retireRequestOwner)
+		t.Cleanup(w.cancelStore)
+		s := w.ownerState
+		limit := max(4096, 4*window)
+		makeRequest := func(n int) pdu.PDU {
+			p := pdu.NewSubmitSM()
+			p.SetSequenceNumber(int32(n))
+			return p
+		}
+		for i := 1; i < limit; i++ {
+			r, err := w.reserveSequence(makeRequest(i), true, nil)
+			require.NoError(t, err)
+			require.True(t, w.beginTransmission(r))
+			require.True(t, settleReservation(r, true, true))
+		}
+		last, err := w.reserveSequence(makeRequest(limit), true, nil)
+		require.NoError(t, err)
+		_, err = w.reserveSequence(makeRequest(limit+1), false, nil)
+		require.ErrorIs(t, err, ErrSequenceExhausted)
+		require.True(t, w.beginTransmission(last))
+		require.True(t, settleReservation(last, true, true))
+		_, err = w.reserveSequence(makeRequest(limit+1), true, nil)
+		require.ErrorIs(t, err, ErrSequenceExhausted)
+		require.Len(t, s.asyncPending, limit)
+		_, err = w.reserveSequence(makeRequest(0), false, nil)
+		require.ErrorIs(t, err, ErrSequenceExhausted)
+		_, err = w.reserveSequence(makeRequest(1), true, nil)
+		require.ErrorIs(t, err, ErrSequenceInUse)
+		require.True(t, s.inUse(1))
+		wrong := pdu.NewEnquireLinkResp()
+		wrong.SetSequenceNumber(1)
+		_, matched := w.matchResponse(wrong, nil)
+		require.False(t, matched)
+		require.True(t, s.inUse(1))
+		cur, matched := w.matchResponse(makeRequest(1).GetResponse(), nil)
+		require.False(t, matched)
+		require.Nil(t, cur.PDU)
+		next, err := w.reserveSequence(makeRequest(1), true, nil)
+		require.NoError(t, err)
+		require.True(t, forgetRequest(next))
 	}
-	for n := int32(1); n <= 4096; n++ {
-		add(n)
-	}
-	s.removeAsyncLocked(1)
-	add(1)
-	add(4097)
-	require.Len(t, s.asyncPending, 4096)
-	require.Equal(t, 4096, s.asyncOrder.Len())
-	require.True(t, s.inUse(1))
-	require.False(t, s.inUse(2))
-	require.True(t, s.inUse(4097))
 }
 
 func TestAsyncPendingFastResponse(t *testing.T) {
@@ -741,4 +780,61 @@ func TestNativeEncodeFailureDoesNotLeakPermit(t *testing.T) {
 	writeWire(t, peer, reply)
 	require.NoError(t, <-errCh)
 	require.Equal(t, "PERMIT-OK", (<-respCh).(*pdu.SubmitSMResp).MessageID)
+}
+
+func TestLateEnquiryCannotClaimReusedSequence(t *testing.T) {
+	for _, automatic := range []bool{false, true} {
+		t.Run(fmt.Sprint(automatic), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := lifecycleSettings()
+				if automatic {
+					cfg.Keepalive.Interval = time.Second
+				}
+				s, peer := testClient(t, cfg)
+				enquiry := func() pdu.PDU {
+					if automatic {
+						time.Sleep(time.Second)
+					} else {
+						require.NoError(t, s.Submit(pdu.NewEnquireLink()))
+					}
+					r := readPacket(t, peer)
+					require.IsType(t, &pdu.EnquireLink{}, r)
+					synctest.Wait()
+					return r
+				}
+				first := enquiry()
+				second := enquiry()
+				require.NotEqual(t, first.GetSequenceNumber(), second.GetSequenceNumber())
+				require.ErrorIs(t, s.TrySubmit(first), ErrSequenceInUse)
+				writeWire(t, peer, first.GetResponse())
+				synctest.Wait()
+				require.ErrorIs(t, s.TrySubmit(second), ErrSequenceInUse)
+				require.NoError(t, s.TrySubmit(first))
+				require.Equal(t, first.GetSequenceNumber(), readPacket(t, peer).GetSequenceNumber())
+			})
+		})
+	}
+}
+
+func TestMissedProbeAtSequenceCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, peer := testClient(t, Settings{Keepalive: KeepaliveSettings{Interval: time.Second}})
+		time.Sleep(time.Second)
+		probe := readPacket(t, peer)
+		require.IsType(t, &pdu.EnquireLink{}, probe)
+		synctest.Wait()
+		owner := s.bound().out.ownerState
+		owner.mu.Lock()
+		for n := int32(2); n <= 4097; n++ {
+			owner.retainSequenceLocked(n, data.SUBMIT_SM_RESP, true)
+		}
+		owner.mu.Unlock()
+		req := pdu.NewSubmitSM()
+		req.SetSequenceNumber(5000)
+		require.ErrorIs(t, s.TrySubmit(req), ErrSequenceExhausted)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.ErrorIs(t, s.ClosedErr(), ErrSequenceExhausted)
+		assertConnectionClosed(t, peer)
+	})
 }

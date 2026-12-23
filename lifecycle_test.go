@@ -617,7 +617,6 @@ func TestWindowGenericNackCompletesRequest(t *testing.T) {
 	var expected, received int
 	s.OnExpectedPduResponse = func(Response) { expected++ }
 	s.OnReceivedPduRequest = func(pdu.PDU) (pdu.PDU, bool) { received++; return nil, false }
-	s.response = func(pdu.PDU) {}
 	v := newReceivable(nil, s, store)
 	nack := pdu.NewGenericNack()
 	nack.SetSequenceNumber(r.GetSequenceNumber())

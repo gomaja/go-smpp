@@ -67,7 +67,7 @@ func ValidateWith(p PDU, profile ValidationProfile) error {
 		v.service(c.ServiceType)
 		v.addresses(c.SourceAddr, c.DestAddr, 21)
 		v.times(c.ScheduleDeliveryTime, c.ValidityPeriod, 17)
-		v.message(c.Message)
+		v.message(c.Message, c.EsmClass)
 	case *DeliverSM:
 		v.service(c.ServiceType)
 		v.addresses(c.SourceAddr, c.DestAddr, 21)
@@ -78,8 +78,9 @@ func ValidateWith(p PDU, profile ValidationProfile) error {
 			maximum = 17
 		}
 		v.times(c.ScheduleDeliveryTime, c.ValidityPeriod, maximum)
-		v.message(c.Message)
+		v.message(c.Message, c.EsmClass)
 	case *DataSM:
+		v.udhi = c.EsmClass&data.SM_UDH_GSM != 0
 		v.service(c.ServiceType)
 		v.addresses(c.SourceAddr, c.DestAddr, 65)
 	case *AlertNotification:
@@ -89,7 +90,7 @@ func ValidateWith(p PDU, profile ValidationProfile) error {
 		v.service(c.ServiceType)
 		v.address("source_addr", c.SourceAddr, 21, data.ESME_RINVSRCADR)
 		v.times(c.ScheduleDeliveryTime, c.ValidityPeriod, 17)
-		v.message(c.Message)
+		v.message(c.Message, c.EsmClass)
 		// SMPP v3.4 §5.2.24, number_of_dests.
 		if profile != ValidationProfileMaxima && len(c.DestAddrs.l) == 0 {
 			v.reject("number_of_dests", data.ESME_RINVNUMDESTS, errors.New("at least one destination required"))
@@ -128,7 +129,7 @@ func ValidateWith(p PDU, profile ValidationProfile) error {
 		v.messageID(c.MessageID, 65)
 		v.address("source_addr", c.SourceAddr, 21, data.ESME_RINVSRCADR)
 		v.times(c.ScheduleDeliveryTime, c.ValidityPeriod, 17)
-		v.message(c.Message)
+		v.message(c.Message, 0)
 	}
 	if profile != ValidationProfileMaxima {
 		v.optional(p)
@@ -140,6 +141,7 @@ type validator struct {
 	errors          []error
 	profile         ValidationProfile
 	hasShortMessage bool
+	udhi            bool
 }
 
 func (v *validator) reject(field string, status data.CommandStatusType, err error) {
@@ -207,7 +209,13 @@ func (v *validator) times(schedule, validity string, maximum int) {
 	v.text("schedule_delivery_time", schedule, maximum)
 	v.text("validity_period", validity, maximum)
 }
-func (v *validator) message(m ShortMessage) {
+func (v *validator) message(m ShortMessage, esm byte) {
+	v.udhi = m.effectiveEsmClass(esm)&data.SM_UDH_GSM != 0
+	if v.profile != ValidationProfileMaxima {
+		if err := m.validateSemanticUDHI(v.udhi); err != nil {
+			v.reject("short_message", data.ESME_RINVMSGLEN, err)
+		}
+	}
 	header := m.headerLength()
 	if header < 0 {
 		v.reject("short_message", data.ESME_RINVMSGLEN, ErrUDHTooLong)

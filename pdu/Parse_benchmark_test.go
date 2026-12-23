@@ -125,3 +125,62 @@ func TestParseAllocationBudget(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkMarshal(b *testing.B) {
+	for _, tc := range benchmarkParseFrames() {
+		b.Run(tc.name, func(b *testing.B) {
+			p, err := Parse(bytes.NewReader(tc.wire))
+			if err != nil {
+				b.Fatal(err)
+			}
+			buf := NewBuffer(nil)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(tc.wire)))
+			for b.Loop() {
+				buf.Reset()
+				p.Marshal(buf)
+				if buf.Err() != nil {
+					b.Fatal(buf.Err())
+				}
+			}
+		})
+	}
+}
+
+func TestParseFrameObservation(t *testing.T) {
+	wire := benchmarkSubmitSM()
+	for _, length := range []int{0, 1, 15, 16, len(wire) - 1, len(wire)} {
+		p, h, n, err := ParseFrame(bytes.NewReader(wire[:length]), 0)
+		if n != length || (err == nil) != (length == len(wire)) || (p != nil) != (err == nil) {
+			t.Fatalf("length %d: consumed %d, PDU %T, err %v", length, n, p, err)
+		}
+		var want Header
+		if length >= 16 {
+			want = ParseHeader([16]byte(wire))
+		}
+		if h != want {
+			t.Fatalf("length %d: got %+v, want %+v", length, h, want)
+		}
+	}
+	r := bytes.NewReader(wire)
+	_, h, n, err := ParseFrame(r, 16)
+	if err == nil || n != 16 || h != ParseHeader([16]byte(wire)) || r.Len() != len(wire)-16 {
+		t.Fatal("oversized frame consumed body or lost header")
+	}
+}
+
+func TestMarshalBackpatchAfterReadAndGrowth(t *testing.T) {
+	b := NewBuffer([]byte("consumedprefix"))
+	b.Next(len("consumed"))
+	for _, frame := range benchmarkParseFrames() {
+		p, err := Parse(bytes.NewReader(frame.wire))
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := bytes.Clone(b.Bytes())
+		p.Marshal(b)
+		if b.Err() != nil || !bytes.Equal(b.Bytes(), append(before, frame.wire...)) {
+			t.Fatalf("appending %s changed frame or prefix: %v", frame.name, b.Err())
+		}
+	}
+}

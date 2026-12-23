@@ -22,6 +22,7 @@ type Session struct {
 	callbacks callbackScope
 	c         Connector
 
+	privateStore bool
 	invalidStore bool
 	terminal     error
 	reason       CloseReason
@@ -102,6 +103,7 @@ func newSession(ctx context.Context, useContext bool, c Connector, settings Sett
 		copyWindow := *w
 		s.settings.WindowedRequestTracking = &copyWindow
 		s.requestStore = NewDefaultStore()
+		s.privateStore = true
 	}
 	for _, opt := range opts {
 		if opt == nil {
@@ -255,6 +257,7 @@ func WithRequestStore(store RequestStore) SessionOption {
 	return func(s *Session) {
 		s.invalidStore = isNil(store)
 		s.requestStore = store
+		s.privateStore = false
 	}
 }
 
@@ -291,7 +294,8 @@ func (s *Session) GetWindowSize() (int, error) {
 	return 0, ErrWindowSizeNotAvailableOnReceiverBinds
 }
 
-// Close stops the session, interrupts bind I/O and joins rebinding and callbacks.
+// Close stops admission, drains a dispatched inbound reply, interrupts bind
+// I/O and joins rebinding and callbacks. Abort interrupts a blocked reply.
 // Inside this session's callback, or when joining would create a cycle between
 // instances' callbacks, it initiates shutdown and returns. The calling callback
 // must return to let cleanup and remaining callbacks finish. One-way calls from
@@ -305,6 +309,17 @@ func (s *Session) GetWindowSize() (int, error) {
 // Connect before that wait can finish.
 func (s *Session) Close() error {
 	s.terminate(CloseReasonExplicit, ErrConnectionClosing)
+	return s.waitClosed()
+}
+
+// Abort interrupts the transport immediately, including a response write
+// already draining in Close. It has the same callback join rules as Close.
+func (s *Session) Abort() error {
+	s.terminateSession(CloseReasonExplicit, ErrConnectionClosing, true)
+	return s.waitClosed()
+}
+
+func (s *Session) waitClosed() error {
 	if !joinCallbackScope(&s.callbacks, s.closeDone) {
 		return nil
 	}
@@ -321,6 +336,10 @@ func (s *Session) recordTerminal(reason CloseReason, cause error) {
 }
 
 func (s *Session) terminate(reason CloseReason, cause error) {
+	s.terminateSession(reason, cause, false)
+}
+
+func (s *Session) terminateSession(reason CloseReason, cause error, force bool) {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		if s.closeDone == nil {
@@ -338,7 +357,7 @@ func (s *Session) terminate(reason CloseReason, cause error) {
 		bound := s.bound()
 		s.mu.Unlock()
 		// Initiate immediately even if rebinding is inside a slow custom Connect.
-		if bound != nil {
+		if bound != nil && !force {
 			bound.stop(ExplicitClosing)
 		}
 		go func() {
@@ -353,6 +372,9 @@ func (s *Session) terminate(reason CloseReason, cause error) {
 			s.rebindWG.Wait()
 			if s.lineage != nil {
 				s.lineage.markLineageClosed()
+				if s.privateStore {
+					releasePrivateStore(s.requestStore.(DefaultStore))
+				}
 			}
 			if h := s.settings.Observability.Hooks.OnSessionClosed; h != nil {
 				var id SessionID
@@ -363,6 +385,15 @@ func (s *Session) terminate(reason CloseReason, cause error) {
 			}
 		}()
 	})
+	// Outside closeOnce so Abort can interrupt a concurrent graceful close.
+	if force {
+		if t := s.bound(); t != nil {
+			t.out.halt(ErrConnectionClosing)
+			t.in.stop(StoppingProcessOnly)
+			t.conn.abort()
+			t.stop(ExplicitClosing)
+		}
+	}
 }
 
 func (s *Session) close() error {
@@ -518,6 +549,9 @@ func (s *Session) ClosedErr() error         { s.mu.Lock(); defer s.mu.Unlock(); 
 func (s *Session) CloseReason() CloseReason { s.mu.Lock(); defer s.mu.Unlock(); return s.reason }
 func (s *Session) Stats() MetricsSnapshot   { return s.settings.metrics.snapshot() }
 func (s *Session) Submit(p pdu.PDU) error   { return s.bound().Submit(p) }
+
+// SubmitContext returns on admission. Keep ctx live until transmission starts.
+// If it expires in the queue, OnSubmitError receives ctx.Err() without a write.
 func (s *Session) SubmitContext(ctx context.Context, p pdu.PDU) error {
 	return s.bound().SubmitContext(ctx, p)
 }

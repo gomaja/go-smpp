@@ -60,6 +60,7 @@ type ServerSession struct {
 	reason                 CloseReason
 	cause                  error
 	graceful               bool
+	drained                <-chan struct{}
 	done                   chan struct{}
 	transportDone          chan struct{}
 	finished               chan struct{}
@@ -133,7 +134,7 @@ func (s *ServerSession) Submit(ctx context.Context, p pdu.PDU) error {
 	if err := s.validateOutbound(p); err != nil {
 		return err
 	}
-	_, err := s.trx.Load().out.submit(ctx, p, submitChecked, nil, nil)
+	_, err := s.trx.Load().out.submit(ctx, p, submitChecked, nil)
 	return err
 }
 
@@ -173,12 +174,17 @@ func (s *ServerSession) Close() error {
 	return nil
 }
 
-// The first terminal transition owns the reason and any final wire reply.
+// The first terminal transition owns the reason. Accepted replies drain independently.
 // No network operation or application callback runs under the routing lock.
 func (s *ServerSession) beginCloseLocked(reason CloseReason, cause error, graceful bool) bool {
-	if s.closing.Swap(true) {
+	if s.closing.Load() {
 		return false
 	}
+	t := s.trx.Load()
+	if t != nil {
+		s.drained = t.in.replies.seal()
+	}
+	s.closing.Store(true)
 	s.reason, s.cause, s.graceful = reason, cause, graceful
 	if s.cancelAuth != nil {
 		s.cancelAuth()
@@ -195,11 +201,20 @@ func (s *ServerSession) beginCloseLocked(reason CloseReason, cause error, gracef
 			srv.sessions[s.systemID] = list
 		}
 	}
-	if t := s.trx.Load(); t != nil {
+	if t != nil {
 		t.out.halt(cause)
 	}
 	close(s.done)
 	return true
+}
+
+func (s *ServerSession) draining() bool {
+	select {
+	case <-s.done:
+		return s.graceful
+	default:
+		return false
+	}
 }
 
 func (s *ServerSession) beginClose(reason CloseReason, cause error) bool {
@@ -280,9 +295,14 @@ func (s *ServerSession) unbindTimeout() time.Duration {
 	return unbindWriteTimeout
 }
 
-func (s *ServerSession) responseWriteTimeout() time.Duration {
+func (s *ServerSession) responseWriteTimeout(control bool) time.Duration {
 	if s.config.WriteTimeout > 0 {
 		return s.config.WriteTimeout
+	}
+	// An application acknowledgement has its own budget even when
+	// UnbindTimeout is explicitly configured for terminal traffic.
+	if !control {
+		return DefaultBindTimeout
 	}
 	if s.config.UnbindTimeout > 0 {
 		return s.config.UnbindTimeout
@@ -293,9 +313,19 @@ func (s *ServerSession) responseWriteTimeout() time.Duration {
 	return DefaultBindTimeout
 }
 
-// SMPP v3.4 §4.2. The timer also bounds waiting for a writer already
-// inside Write, which a deadline installed after taking writeMu cannot do.
+// SMPP v3.4 §4.2. Accepted handlers keep their response write budget.
+// Start the shorter unbind watchdog only after the last reply finishes.
 func (s *ServerSession) unbind() {
+	if s.drained != nil {
+		select {
+		case <-s.drained:
+		case <-s.transportDone:
+			return
+		}
+	}
+	if s.closed.Load() {
+		return
+	}
 	timeout := s.unbindTimeout()
 	defer s.closeTransport()
 	n, err := s.trx.Load().out.nextSequence()
@@ -338,7 +368,7 @@ func (s *ServerSession) startIO() error {
 	t.in.startGate = s.startGate
 	t.out.keepaliveGate = s.startGate
 	t.in.onWriteTimeout = s.replyTimeout
-	t.in.settings.WriteTimeout = s.responseWriteTimeout()
+	t.in.settings.WriteTimeout = s.responseWriteTimeout(true)
 	t.in.maxPDUSize = s.server.settings.Limits.MaxPDUSize
 	t.in.onTerminal = s.transportFailure
 	t.in.onUnbind = func() { s.beginClose(CloseReasonPeerUnbind, ErrPeerUnbind) }
@@ -371,7 +401,7 @@ func (s *ServerSession) replyTimeout() {
 
 func (s *ServerSession) writeResponse(p pdu.PDU, timeout time.Duration, final bool) error {
 	out := s.trx.Load().out
-	frame, err := encodeFrame(p)
+	frame, err := s.connection.encodeFrame(p)
 	if err != nil {
 		out.settings.metrics.EncodeErrors.Add(1)
 		return err
@@ -392,12 +422,21 @@ func (s *ServerSession) writeResponse(p pdu.PDU, timeout time.Duration, final bo
 func (s *ServerSession) handlePDU(p pdu.PDU) (pdu.PDU, bool) {
 	var response pdu.PDU
 	var closeBind bool
-	var fallback pdu.PDU
+	seq := p.GetSequenceNumber()
+	fallback := func(status data.CommandStatusType) pdu.PDU {
+		if !p.CanResponse() {
+			return nil
+		}
+		r := p.GetResponse()
+		r.SetCommandStatus(status)
+		r.SetSequenceNumber(seq)
+		return headerOnlyResponse{r}
+	}
 	switch request := p.(type) {
 	case *pdu.Unbind:
-		if s.CloseReason() != CloseReasonPeerUnbind {
-			return nil, false
-		}
+		// SMPP v5 §2.3.5. Admission precedes onUnbind, so local
+		// shutdown may own the reason. Close before releasing the reply
+		// gate to prevent a second, locally initiated unbind.
 		defer s.closeTransport()
 		closeBind = true
 		response = request.GetResponse()
@@ -407,44 +446,36 @@ func (s *ServerSession) handlePDU(p pdu.PDU) (pdu.PDU, bool) {
 		response = request.GetResponse()
 		response.SetCommandStatus(data.ESME_RALYBND)
 	default:
-		if s.closing.Load() {
+		if s.closed.Load() || (s.closing.Load() && !p.CanResponse()) {
 			return nil, false
 		}
-		if p.CanResponse() {
-			fallback = p.GetResponse()
-			fallback.SetCommandStatus(data.ESME_RSYSERR)
-			fallback.SetSequenceNumber(p.GetSequenceNumber())
-			fallback = headerOnlyResponse{fallback}
-		}
 		if !s.permitsInbound(p) {
-			if fallback == nil {
-				return nil, false
-			}
-			fallback.SetCommandStatus(data.ESME_RINVBNDSTS)
-			response = fallback
+			response = fallback(data.ESME_RINVBNDSTS)
 		} else if s.config.OnPDU != nil {
-			seq, expected := p.GetSequenceNumber(), expectedResponse(p)
+			expected := expectedResponse(p)
 			response, closeBind = s.config.OnPDU(s.Info(), p)
 			if closeBind {
-				if !s.beginClose(CloseReasonHandlerRequested, ErrConnectionClosing) {
-					return nil, false
+				closeBind = s.beginClose(CloseReasonHandlerRequested, ErrConnectionClosing)
+				if closeBind {
+					defer s.closeTransport()
 				}
-				defer s.closeTransport()
-			} else if s.closing.Load() {
+			}
+			if s.closed.Load() {
 				return nil, false
 			}
 			if response != nil && (isNil(response) || expected == 0 || response.GetSequenceNumber() != seq || !responseMatchesExpected(response, expected)) {
 				s.server.reportWorkerError(s.contextError(fmt.Errorf("mismatched handler response: expected command %v or generic_nack with sequence %d", expected, seq)))
-				response = fallback
+				response = fallback(data.ESME_RSYSERR)
 			}
 		} else {
-			response = fallback
+			response = fallback(data.ESME_RSYSERR)
 		}
 	}
 	if response == nil {
 		return nil, false
 	}
-	timeout := s.responseWriteTimeout()
+	_, unbind := p.(*pdu.Unbind)
+	timeout := s.responseWriteTimeout(unbind)
 	prepared, err := s.preparePDU(response)
 	if err == nil {
 		err = s.writeResponse(prepared, timeout, closeBind)
@@ -452,12 +483,13 @@ func (s *ServerSession) handlePDU(p pdu.PDU) (pdu.PDU, bool) {
 	if err != nil {
 		s.reportResponseError(response, err)
 		if errors.Is(err, pdu.ErrEncode) {
-			if fallback == nil {
+			replacement := fallback(data.ESME_RSYSERR)
+			if replacement == nil {
 				return nil, false
 			}
-			err = s.writeResponse(fallback, timeout, closeBind)
+			err = s.writeResponse(replacement, timeout, closeBind)
 			if err != nil {
-				s.reportResponseError(fallback, err)
+				s.reportResponseError(replacement, err)
 			}
 		}
 		if err != nil {

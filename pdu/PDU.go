@@ -100,7 +100,10 @@ func (c *base) GetHeader() Header {
 }
 
 func (c *base) unmarshal(b *ByteBuffer, bodyReader func(*ByteBuffer) error, commandIDs ...data.CommandIDType) (err error) {
-	if err = c.Header.Unmarshal(b); err != nil {
+	if b.parsed.CommandLength != 0 {
+		c.Header = b.parsed
+		b.parsed = Header{}
+	} else if err = c.Header.Unmarshal(b); err != nil {
 		return err
 	}
 	// SMPP v3.4 §§3.2.1, 5.1.1: command_length bounds this PDU,
@@ -179,33 +182,47 @@ func (e *encodeFailure) Error() string        { return e.err.Error() }
 func (e *encodeFailure) Unwrap() error        { return e.err }
 func (e *encodeFailure) Is(target error) bool { return target == ErrEncode }
 
-// Marshal to buffer.
+// MarshalWithErrorTLVs explicitly enables extended response diagnostics
+// (SMPP v5 §4.8.4.1) for a peer that accepts them.
+func MarshalWithErrorTLVs(p PDU, b *ByteBuffer) {
+	previous := b.errorTLVs
+	b.errorTLVs = true
+	defer func() { b.errorTLVs = previous }()
+	p.Marshal(b)
+}
+
+// Write directly into the destination. Backpatch command_length relative
+// to this frame, rolling back only this append on failure (v3.4 §5.1.1).
 func (c *base) marshal(b *ByteBuffer, bodyWriter func(*ByteBuffer)) {
-	bodyBuf := NewBuffer(nil)
-
-	// body
-	if bodyWriter != nil {
-		bodyWriter(bodyBuf)
-	}
-
-	// optional body
-	for _, v := range c.OptionalParameters {
-		v.Marshal(bodyBuf)
-	}
-	if data.PDU_HEADER_SIZE+bodyBuf.Len() > data.MAX_PDU_LEN {
-		bodyBuf.setError(fmt.Errorf("PDU length exceeds supported maximum %d", data.MAX_PDU_LEN))
-	}
-	if bodyBuf.Err() != nil {
-		b.setError(&encodeFailure{err: bodyBuf.Err()})
+	if b.Err() != nil {
 		return
 	}
-
-	// write header
-	c.CommandLength = int32(data.PDU_HEADER_SIZE + bodyBuf.Len())
+	// SMPP v5 §3.2.1.3 and v3.4 §§4.1.2, 4.1.4, 4.1.6, 4.4.2.
+	// Omit the whole failure body without discarding caller-owned TLVs.
+	if uint32(c.CommandID)>>31 != 0 && !c.IsOk() && (!b.errorTLVs || len(c.OptionalParameters) == 0) {
+		c.CommandLength = data.PDU_HEADER_SIZE
+		c.Header.Marshal(b)
+		return
+	}
+	start := b.Len()
 	c.Header.Marshal(b)
-
-	// write body and its optional params
-	b.WriteBuffer(bodyBuf)
+	if bodyWriter != nil {
+		bodyWriter(b)
+	}
+	for _, v := range c.OptionalParameters {
+		v.Marshal(b)
+	}
+	length := b.Len() - start
+	if length > data.MAX_PDU_LEN {
+		b.setError(fmt.Errorf("PDU length exceeds supported maximum %d", data.MAX_PDU_LEN))
+	}
+	if err := b.Err(); err != nil {
+		b.Truncate(start)
+		b.err = &encodeFailure{err: err}
+		return
+	}
+	c.CommandLength = int32(length)
+	endianese.PutUint32(b.Bytes()[start:], uint32(length))
 }
 
 // RegisterOptionalParam replaces the first instance of a tag, or appends it
@@ -299,39 +316,42 @@ func Parse(r io.Reader) (PDU, error) { return ParseWithLimit(r, data.MAX_PDU_LEN
 
 // ParseWithLimit enforces a local frame limit before allocating the body.
 // Zero uses the codec ceiling. A framing error requires disconnecting.
-func ParseWithLimit(r io.Reader, limit int) (pdu PDU, err error) {
+func ParseWithLimit(r io.Reader, limit int) (PDU, error) {
+	p, _, _, err := ParseFrame(r, limit)
+	return p, err
+}
+
+// ParseFrame applies ParseWithLimit's bounds and returns the header and
+// number of bytes consumed even on error. A partial header returns Header{}.
+func ParseFrame(r io.Reader, limit int) (pdu PDU, header Header, n int, err error) {
 	if limit <= 0 || limit > data.MAX_PDU_LEN {
 		limit = data.MAX_PDU_LEN
 	}
 	var headerBytes [16]byte
 
-	if _, err = io.ReadFull(r, headerBytes[:]); err != nil {
+	if n, err = io.ReadFull(r, headerBytes[:]); err != nil {
 		err = fmt.Errorf("read PDU header: %w: %w", ErrIncompletePDU, err)
 		return
 	}
 
-	header := ParseHeader(headerBytes)
+	header = ParseHeader(headerBytes)
 	if header.CommandLength < 16 || int(header.CommandLength) > limit {
 		err = fmt.Errorf("%w (%d): %w", ErrInvalidCommandLength, header.CommandLength, ErrInvalidPDU)
 		return
 	}
 
-	// read pdu body
-	bodyBytes := make([]byte, header.CommandLength-16)
-	if len(bodyBytes) > 0 {
-		if _, err = io.ReadFull(r, bodyBytes); err != nil {
-			err = fmt.Errorf("read PDU body: %w: %w", ErrIncompletePDU, err)
-			return
-		}
+	// Allocate just the bounded body. Unmarshal consumes the already
+	// decoded header instead of rebuilding and reparsing a complete frame.
+	body := make([]byte, int(header.CommandLength)-data.PDU_HEADER_SIZE)
+	read, readErr := io.ReadFull(r, body)
+	n += read
+	if readErr != nil {
+		err = fmt.Errorf("read PDU body: %w: %w", ErrIncompletePDU, readErr)
+		return
 	}
-
-	// try to create pdu
 	if pdu, err = createPDUForUnmarshal(header.CommandID); err == nil {
-		buf := NewBuffer(make([]byte, 0, header.CommandLength))
-		_, _ = buf.Write(headerBytes[:])
-		if len(bodyBytes) > 0 {
-			_, _ = buf.Write(bodyBytes)
-		}
+		buf := NewBuffer(body)
+		buf.parsed = header
 		err = pdu.Unmarshal(buf)
 	}
 	if err != nil {

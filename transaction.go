@@ -1,9 +1,9 @@
 package gosmpp
 
 import (
-	"container/list"
 	"context"
 	"errors"
+	"net"
 	"time"
 
 	"github.com/gomaja/go-smpp/data"
@@ -57,7 +57,6 @@ func (t *transmittable) setCause(err error) {
 // or charging the request window.
 type asyncReservation struct {
 	expected data.CommandIDType
-	position *list.Element
 	dropLate bool
 }
 
@@ -67,34 +66,23 @@ func (s *requestOwnerState) inUse(n int32) bool {
 	return reserved || pending || n == s.probe
 }
 
-// Transfer the reservation under the owner lock before Write. A fast peer
-// may respond before Write returns. Only the writer inserts FIFO entries.
-func (s *requestOwnerState) beginAsync(r Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.beginAsyncLocked(r, false)
+// SMPP v3.4 §5.1.4 and v5 §2.6. Budget every admission for a
+// possible timeout. Moving a request from bySequence to asyncPending
+// then never needs to evict a sequence still visible to the peer.
+func (s *requestOwnerState) sequenceFull() bool {
+	return len(s.bySequence)+len(s.asyncPending) >= max(4096, 4*cap(s.permits))
 }
 
 func (s *requestOwnerState) beginAsyncLocked(r Request, dropLate bool) {
 	s.releaseSequence(r)
+	s.retainSequenceLocked(r.GetSequenceNumber(), r.Expected, dropLate)
+}
+
+func (s *requestOwnerState) retainSequenceLocked(n int32, expected data.CommandIDType, dropLate bool) {
 	if s.asyncPending == nil {
 		s.asyncPending = make(map[int32]asyncReservation)
 	}
-	n := r.GetSequenceNumber()
-	if _, exists := s.asyncPending[n]; exists {
-		s.removeAsyncLocked(n)
-	}
-	if len(s.asyncPending) >= max(4096, 4*cap(s.permits)) {
-		s.removeAsyncLocked(s.asyncOrder.Front().Value.(int32))
-	}
-	s.asyncPending[n] = asyncReservation{r.Expected, s.asyncOrder.PushBack(n), dropLate}
-}
-
-func (s *requestOwnerState) removeAsyncLocked(n int32) {
-	if entry, ok := s.asyncPending[n]; ok {
-		s.asyncOrder.Remove(entry.position)
-		delete(s.asyncPending, n)
-	}
+	s.asyncPending[n] = asyncReservation{expected: expected, dropLate: dropLate}
 }
 
 func (t *transmittable) nextLocked(s *requestOwnerState) (int32, error) {
@@ -158,6 +146,14 @@ func (t *transmittable) reserveSequence(p pdu.PDU, track bool, waiter chan trans
 	s.mu.Lock()
 	n := p.GetSequenceNumber()
 	assign := n <= 0 || t.settings.SequenceMode == SequenceAlwaysAssign
+	if !assign && s.inUse(n) {
+		s.mu.Unlock()
+		return Request{}, ErrSequenceInUse
+	}
+	if s.sequenceFull() {
+		s.mu.Unlock()
+		return Request{}, ErrSequenceExhausted
+	}
 	if assign {
 		var err error
 		n, err = t.nextLocked(s)
@@ -166,9 +162,6 @@ func (t *transmittable) reserveSequence(p pdu.PDU, track bool, waiter chan trans
 			return Request{}, err
 		}
 		p.SetSequenceNumber(n)
-	} else if s.inUse(n) {
-		s.mu.Unlock()
-		return Request{}, ErrSequenceInUse
 	}
 	r := t.newRequest(p)
 	if track {
@@ -250,11 +243,11 @@ func (t *transceivable) Request(ctx context.Context, p pdu.PDU) (response pdu.PD
 			}
 		}()
 	}
-	if isNil(ctx) || isNil(p) || uint32(p.GetHeader().CommandID)&0x80000000 != 0 || !p.CanResponse() || isNil(p.GetResponse()) {
+	if isNil(ctx) || isNil(p) || uint32(p.GetHeader().CommandID)&0x80000000 != 0 || expectedResponse(p) == 0 {
 		return nil, out.requestError(p, OutcomeRejected, false, errors.New("a context and a response-bearing request are required"))
 	}
 	waiter := make(chan transactionResult, 1)
-	r, err := out.submit(ctx, p, submitChecked, waiter, nil)
+	r, err := out.submit(ctx, p, submitChecked, waiter)
 	if err != nil {
 		outcome := OutcomeRejected
 		switch {
@@ -326,7 +319,7 @@ func (t *transmittable) failNativeChecked(r Request, outcome RequestOutcome, cau
 	s.claimLocked(cur)
 	if wasTransmitting && outcome != OutcomeWriteError && cur.Expected != 0 {
 		// The peer may still send a delayed reply; prevent immediate sequence
-		// reuse until that reply arrives or FIFO eviction occurs (SMPP v3.4 §5.1.4).
+		// reuse until that reply arrives or the generation ends (SMPP v3.4 §5.1.4).
 		s.beginAsyncLocked(cur.Request, true)
 	}
 	if cur.stored {
@@ -407,9 +400,9 @@ func (t *transmittable) matchResponse(p pdu.PDU, decodeErr error) (ownedRequest,
 	cur, ok := s.requests[s.bySequence[n]]
 	if !ok || cur.Owner != t.owner || cur.GetSequenceNumber() != n || !cur.transmitting || cur.completed || !responseMatchesExpected(p, cur.Expected) {
 		if pending, exists := s.asyncPending[n]; exists && responseMatchesExpected(p, pending.expected) {
-			s.removeAsyncLocked(n)
+			delete(s.asyncPending, n)
 			if pending.dropLate {
-				// Late reply to a cancelled/expired native request: consume on
+				// Late reply to a cancelled or expired request: consume on
 				// non-windowed transports so it never reaches unrelated handlers;
 				// windowed transports still surface it via OnUnexpectedPduResponse.
 				if t.settings.WindowedRequestTracking == nil {
@@ -537,6 +530,14 @@ func (t *transmittable) releaseBytes(n int64) {
 
 func expectedResponse(p pdu.PDU) data.CommandIDType {
 	if p.CanResponse() {
+		// SMPP v3.4 §5.1.2, Table 5-1. Response IDs set bit 31.
+		// Preserve the GetResponse contract for custom commands.
+		switch id := p.GetHeader().CommandID; id {
+		case data.BIND_RECEIVER, data.BIND_TRANSMITTER, data.BIND_TRANSCEIVER, data.UNBIND,
+			data.SUBMIT_SM, data.SUBMIT_MULTI, data.DELIVER_SM, data.DATA_SM, data.QUERY_SM,
+			data.CANCEL_SM, data.REPLACE_SM, data.ENQUIRE_LINK:
+			return data.CommandIDType(uint32(id) | 0x80000000)
+		}
 		if resp := p.GetResponse(); !isNil(resp) {
 			return resp.GetHeader().CommandID
 		}
@@ -549,6 +550,34 @@ func (t *transmittable) now() time.Time {
 		return t.settings.now()
 	}
 	return time.Now()
+}
+
+// The writer also schedules probes. A blocked application or probe write
+// must therefore have its own transport deadline when monitoring is on.
+func (s Settings) writeLimit() (time.Duration, bool) {
+	k := s.Keepalive
+	if k.Interval > 0 && (k.MaxMissed > 0 || k.ResponseLimit > 0) {
+		limit := k.ResponseLimit
+		if limit == 0 {
+			limit = k.Interval
+		}
+		if s.WriteTimeout <= 0 || limit < s.WriteTimeout {
+			return limit, true
+		}
+	}
+	return s.WriteTimeout, false
+}
+
+func (t *transmittable) writeFrame(frame []byte, begin func() bool) (int, error) {
+	limit, guard := t.settings.writeLimit()
+	n, err := t.conn.writeFrameWithTimeout(frame, limit, begin)
+	if guard && err != nil && !t.stopping() {
+		if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+			err = errors.Join(ErrKeepaliveTimeout, err)
+			t.setCause(err)
+		}
+	}
+	return n, err
 }
 
 // keepalive runs on the writer. Housekeeping owns one independent slot and
@@ -572,7 +601,6 @@ func (t *transmittable) keepalive(now time.Time) bool {
 			s.mu.Unlock()
 			return false
 		}
-		s.probe = 0
 		s.missed++
 		t.settings.metrics.EnquireTimeouts.Add(1)
 		if k.MaxMissed > 0 && s.missed >= k.MaxMissed {
@@ -581,6 +609,16 @@ func (t *transmittable) keepalive(now time.Time) bool {
 			t.closing(ConnectionIssue)
 			return true
 		}
+		// A delayed enquire_link_resp must not acknowledge a later
+		// probe or an application enquiry with the same sequence.
+		if s.sequenceFull() {
+			s.mu.Unlock()
+			t.setCause(ErrSequenceExhausted)
+			t.closing(ConnectionIssue)
+			return true
+		}
+		s.retainSequenceLocked(s.probe, data.ENQUIRE_LINK_RESP, true)
+		s.probe = 0
 	}
 	if now.Sub(s.probeAt) < k.Interval || k.IdleOnly && now.Sub(time.Unix(0, t.activity.Load())) < k.Interval {
 		s.mu.Unlock()
@@ -601,10 +639,13 @@ func (t *transmittable) keepalive(now time.Time) bool {
 	packet := pdu.NewEnquireLink()
 	packet.SetSequenceNumber(n)
 	start := time.Now()
-	frame, err := encodeFrame(packet)
+	frame, err := t.conn.encodeFrame(packet)
 	var wrote int
 	if err == nil {
-		wrote, err = t.conn.writeFrameWithTimeout(frame, t.settings.WriteTimeout, func() bool { return !t.stopping() })
+		wrote, err = t.writeFrame(frame, func() bool { return !t.stopping() })
+		if errors.Is(err, ErrKeepaliveTimeout) {
+			t.settings.metrics.EnquireTimeouts.Add(1)
+		}
 	}
 	at := time.Now()
 	if t.stopping() && errors.Is(err, ErrConnectionClosing) {

@@ -8,16 +8,18 @@ import (
 	"github.com/gomaja/go-smpp/data"
 )
 
-func TestErrorResponsesOmitBodyUnlessTLVs(t *testing.T) {
-	for _, create := range []func() PDU{NewBindReceiverResp, NewBindTransmitterResp, NewBindTransceiverResp, NewSubmitSMResp} {
+func TestErrorResponsesRequireExplicitDiagnostics(t *testing.T) {
+	for _, create := range []func() PDU{NewBindReceiverResp, NewBindTransmitterResp, NewBindTransceiverResp, NewSubmitSMResp,
+		NewDataSMResp, NewDeliverSMResp, NewSubmitMultiResp, NewQuerySMResp,
+		NewCancelSMResp, NewReplaceSMResp, NewEnquireLinkResp, NewUnbindResp, NewGenericNack} {
 		for _, tlv := range []bool{false, true} {
 			response := create()
+			response.SetCommandStatus(data.ESME_RSYSERR)
 			switch r := response.(type) {
 			case *BindResp:
 				r.CommandStatus = data.ESME_RBINDFAIL
 				r.SystemID = "ignored"
 			case *SubmitSMResp:
-				r.CommandStatus = data.ESME_RSYSERR
 				r.MessageID = "ignored"
 			}
 			if tlv {
@@ -28,8 +30,13 @@ func TestErrorResponsesOmitBodyUnlessTLVs(t *testing.T) {
 			if b.Err() != nil {
 				t.Fatalf("%T marshal error: %v", response, b.Err())
 			}
-			if !tlv && (b.Len() != 16 || binary.BigEndian.Uint32(b.Bytes()[:4]) != 16) {
+			if b.Len() != 16 || binary.BigEndian.Uint32(b.Bytes()[:4]) != 16 {
 				t.Errorf("%T error length=%d, want 16", response, b.Len())
+			}
+			b.Reset()
+			MarshalWithErrorTLVs(response, b)
+			if b.Err() != nil {
+				t.Fatal(b.Err())
 			}
 			parsed, err := Parse(bytes.NewReader(b.Bytes()))
 			if err != nil {

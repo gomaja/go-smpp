@@ -7,10 +7,9 @@ import (
 // PDUCallback handles received PDU.
 type PDUCallback func(pdu pdu.PDU, responded bool)
 
-// AllPDUCallback handles all received PDU.
-//
-// This pdu is NOT responded to automatically, manual response/handling is needed
-// and the bind can be closed by retuning true on closeBind.
+// AllPDUCallback returns a response or nil and whether to close the bind.
+// Returning a request triggers OnSubmitError and, when a reply is expected,
+// a header-only ESME_RSYSERR response. Use Submit to send a new request.
 type AllPDUCallback func(pdu pdu.PDU) (responsePdu pdu.PDU, closeBind bool)
 
 // PDUErrorCallback notifies fail-to-submit PDU with along error.

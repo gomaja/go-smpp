@@ -501,8 +501,7 @@ func (s *ServerSession) handleBind() (bindErr error) {
 	for br == nil {
 		// Raw reads leave pipelined post-bind bytes on the socket. The retained
 		// Connection's buffered reader takes ownership only after binding.
-		frame := &frameReader{Reader: s.conn}
-		p, err := pdu.ParseWithLimit(frame, s.server.settings.Limits.MaxPDUSize)
+		p, header, n, err := pdu.ParseFrame(s.conn, s.server.settings.Limits.MaxPDUSize)
 		if err != nil {
 			var decoded *pdu.DecodeError
 			if errors.As(err, &decoded) {
@@ -530,14 +529,10 @@ func (s *ServerSession) handleBind() (bindErr error) {
 					response, _ := pdu.CreatePDUFromCmdID(data.CommandIDType(uint32(decoded.Header.CommandID) | 0x80000000))
 					return s.writeBindErrorResponse(response, decoded.Status, decoded.Header.SequenceNumber, err)
 				}
-			} else if frame.n > 0 {
+			} else if n > 0 {
 				// SMPP v3.4 §§4.3, 4.3.1: damaged framing gets RINVCMDLEN;
 				// retain the sequence only when the full header was received.
-				var sequence int32
-				if frame.n == len(frame.header) {
-					sequence = pdu.ParseHeader(frame.header).SequenceNumber
-				}
-				return s.writeBindErrorResponse(pdu.NewGenericNack(), data.ESME_RINVCMDLEN, sequence, err)
+				return s.writeBindErrorResponse(pdu.NewGenericNack(), data.ESME_RINVCMDLEN, header.SequenceNumber, err)
 			}
 			return s.newServerBindError(bindReadSummary(err), err)
 		}
@@ -657,7 +652,7 @@ func (s *ServerSession) reportSubmitError(p pdu.PDU, err error) {
 func (s *ServerSession) reportResponseError(p pdu.PDU, err error) {
 	// A handler that stopped its account cannot respond afterward. Queued
 	// application submissions still go through reportSubmitError unconditionally.
-	if (s.closed.Load() || s.closing.Load()) && (errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, ErrConnectionClosing)) {
+	if (s.closed.Load() || s.closing.Load() && !s.draining()) && (errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, ErrConnectionClosing)) {
 		return
 	}
 	s.reportSubmitError(p, err)
@@ -668,6 +663,11 @@ func (s *ServerSession) preparePDU(p pdu.PDU) (pdu.PDU, error) {
 	// including application responses and server-originated delivery PDUs.
 	if p == nil || s.interfaceVersion >= data.SMPP_V34 {
 		return p, nil
+	}
+	// SMPP v3.4 §4.4.2. The failed body is absent even on legacy
+	// connections, so its message ID and TLVs are never forwarded.
+	if p.GetHeader().CommandID == data.SUBMIT_SM_RESP && !p.IsOk() {
+		return headerOnlyResponse{p}, nil
 	}
 	// SMPP v3.4 §3.4 limits generated message IDs to eight octets for
 	// v3.3 and earlier. Truncation could collapse distinct submissions.

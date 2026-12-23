@@ -91,7 +91,9 @@ func (s *ServerSession) eligible(cmd data.CommandIDType, optional bool) error {
 		if s.bindingType != pdu.Receiver && s.bindingType != pdu.Transceiver {
 			return ErrNoLiveSession
 		}
-	case data.ENQUIRE_LINK, data.UNBIND:
+	case data.UNBIND:
+		return ErrUnbindRequiresClose
+	case data.ENQUIRE_LINK:
 	default:
 		return ErrNoLiveSession
 	}
@@ -110,6 +112,9 @@ func (srv *Server) SelectSession(id string, p pdu.PDU) (*ServerSession, error) {
 		return nil, errors.New("nil PDU")
 	}
 	h, optional := p.GetHeader(), hasOptionalParameters(p)
+	if h.CommandID == data.UNBIND {
+		return nil, ErrUnbindRequiresClose
+	}
 	srv.mu.Lock()
 	account := srv.credStore[id]
 	if account == nil || len(srv.sessions[id]) == 0 {

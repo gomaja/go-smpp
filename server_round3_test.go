@@ -181,6 +181,9 @@ func TestServerWriteFailureReportedOnceTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	trx := testServerTransceiver(t, srv)
+	if err := trx.conn.conn.(*net.TCPConn).SetWriteBuffer(4096); err != nil {
+		t.Fatal(err)
+	}
 	// Keep the peer open without reading, filling the socket buffers until a
 	// real write timeout closes the session and interrupts its TCP reader.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -192,8 +195,8 @@ func TestServerWriteFailureReportedOnceTCP(t *testing.T) {
 		}
 		_, err := srv.SubmitToSystemID(ctx, "sys", d)
 		if err != nil {
-			if ctx.Err() != nil {
-				t.Fatalf("socket did not reach a write timeout before the overall deadline: %v", err)
+			if ctx.Err() != nil || errors.Is(err, ErrSequenceExhausted) {
+				t.Fatalf("socket did not reach a write timeout before stopping: %v", err)
 			}
 			break
 		}

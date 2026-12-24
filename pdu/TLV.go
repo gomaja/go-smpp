@@ -156,18 +156,23 @@ func (t *Field) Marshal(w *ByteBuffer) {
 
 // Unmarshal from reader.
 func (t *Field) Unmarshal(b *ByteBuffer) (err error) {
+	wire := b.Bytes()
+	n, ok := tlvSize(wire)
+	if !ok {
+		return ErrBufferNotEnoughByteToRead
+	}
+	t.Tag = Tag(binary.BigEndian.Uint16(wire))
+	t.Data = append([]byte(nil), wire[4:n]...)
+	b.Next(n)
+	return nil
+}
+
+func tlvSize(wire []byte) (int, bool) {
 	// SMPP v3.4 §§3.1, 3.2.4.1: length is an unsigned two-octet
 	// integer. Check the entire TLV before consuming any part of it.
-	wire := b.Bytes()
 	if len(wire) < 4 {
-		return ErrBufferNotEnoughByteToRead
+		return 0, false
 	}
-	n := int(binary.BigEndian.Uint16(wire[2:4]))
-	if n > len(wire)-4 {
-		return ErrBufferNotEnoughByteToRead
-	}
-	t.Tag = Tag(binary.BigEndian.Uint16(wire[:2]))
-	t.Data = append([]byte(nil), wire[4:4+n]...)
-	b.Next(4 + n)
-	return nil
+	n := 4 + int(binary.BigEndian.Uint16(wire[2:4]))
+	return n, n <= len(wire)
 }

@@ -452,14 +452,9 @@ func (c *ShortMessage) effectiveEsmClass(esm byte) byte {
 }
 
 func (c *ShortMessage) validateUDHI(udhi bool) error {
-	if !udhi {
-		return nil
-	}
-	header, err := c.headerBytes()
-	if err != nil {
-		return err
-	}
-	if len(header) > 0 {
+	// Structured headers are checked and serialized by marshal. Only raw
+	// payloads need a separate UDHL bound check (TS 23.040 §9.2.3.24).
+	if !udhi || c.headerLength() != 0 {
 		return nil
 	}
 	if len(c.messageData) > 0 && 1+int(c.messageData[0]) > len(c.messageData) {

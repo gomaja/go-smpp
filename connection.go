@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gomaja/go-smpp/data"
 	"github.com/gomaja/go-smpp/pdu"
 )
 
@@ -20,6 +21,7 @@ type Connection struct {
 	clientID       string
 	id             SessionID
 	capabilities   PeerCapabilities
+	clientBind     data.CommandIDType // zero unless the connector enforces bind direction
 	generator      SequenceGenerator
 	readBufferSize int
 	conn           net.Conn
@@ -33,6 +35,41 @@ type Connection struct {
 	closing        atomic.Bool
 	writeFailed    atomic.Bool
 	replyExpired   atomic.Bool
+}
+
+// SMPP v3.4 §§2.2.1, 2.3–2.7 and v5 §2.4 Table 2-1. Enforce the
+// negotiated direction on client binds using WithStrictBindDirection. Other
+// connections allow both roles, as v5 §2.4 permits for a routing entity.
+// Vendor commands have no entry in the matrix.
+func (c *Connection) clientMaySend(id data.CommandIDType) bool {
+	if c == nil || c.clientBind == 0 {
+		return true
+	}
+	switch id {
+	case data.BIND_RECEIVER, data.BIND_TRANSMITTER, data.BIND_TRANSCEIVER,
+		data.BIND_RECEIVER_RESP, data.BIND_TRANSMITTER_RESP, data.BIND_TRANSCEIVER_RESP,
+		data.OUTBIND, data.DELIVER_SM, data.ALERT_NOTIFICATION,
+		data.SUBMIT_SM_RESP, data.SUBMIT_MULTI_RESP, data.REPLACE_SM_RESP, data.CANCEL_SM_RESP, data.QUERY_SM_RESP:
+		return false
+	case data.SUBMIT_SM, data.SUBMIT_MULTI, data.DATA_SM, data.REPLACE_SM, data.CANCEL_SM, data.QUERY_SM:
+		return c.clientBind != data.BIND_RECEIVER
+	case data.DELIVER_SM_RESP, data.DATA_SM_RESP:
+		return c.clientBind != data.BIND_TRANSMITTER
+	}
+	return true
+}
+
+func (c *Connection) clientMayReceiveRequest(id data.CommandIDType) bool {
+	if c.clientBind == 0 {
+		return true
+	}
+	switch id {
+	case data.UNBIND, data.ENQUIRE_LINK:
+		return true
+	case data.DELIVER_SM, data.DATA_SM, data.ALERT_NOTIFICATION:
+		return c.clientBind != data.BIND_TRANSMITTER
+	}
+	return false
 }
 
 // NewConnection returns a Connection. Its read buffer is allocated on the first
@@ -217,7 +254,8 @@ func (c *Connection) writePDU(p pdu.PDU) (int, error) {
 func (c *Connection) encodeFrame(p pdu.PDU) ([]byte, error) {
 	// Use the received length for forwarded PDUs, and allow space for a
 	// full SMS on freshly constructed message requests.
-	size := int(p.GetHeader().CommandLength)
+	want := p.GetHeader()
+	size := int(want.CommandLength)
 	if size < 16 || size > 512 {
 		switch p.(type) {
 		case *pdu.SubmitSM, *pdu.DeliverSM, *pdu.SubmitMulti:
@@ -233,7 +271,18 @@ func (c *Connection) encodeFrame(p pdu.PDU) ([]byte, error) {
 	if err := buf.Err(); err != nil {
 		return nil, pdu.NewEncodeError(p, err)
 	}
-	return buf.Bytes(), nil
+	frame := buf.Bytes()
+	// SMPP v3.4 §§5.1.1–4, v5 §3.2.1. Custom Marshal implementations
+	// must emit exactly the frame admitted by the session. CommandLength
+	// is derived during encoding, so compare it with the actual byte count.
+	if len(frame) < data.PDU_HEADER_SIZE || len(frame) > data.MAX_PDU_LEN {
+		return nil, pdu.NewEncodeError(p, pdu.ErrInvalidCommandLength)
+	}
+	want.CommandLength = int32(len(frame))
+	if pdu.ParseHeader([data.PDU_HEADER_SIZE]byte(frame)) != want {
+		return nil, pdu.NewEncodeError(p, pdu.ErrInvalidPDU)
+	}
+	return frame, nil
 }
 
 func (c *Connection) writeFrame(frame []byte) (n int, err error) {

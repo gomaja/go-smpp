@@ -36,7 +36,11 @@ type transaction struct {
 
 func responseMatchesExpected(p pdu.PDU, expected data.CommandIDType) bool {
 	// SMPP v3.4 §§4.3.1, 5.1.4. A nack identifies no original command.
-	return p != nil && (p.GetHeader().CommandID == expected || p.IsGNack())
+	if p == nil {
+		return false
+	}
+	id := p.GetHeader().CommandID
+	return id == expected || id == data.GENERIC_NACK
 }
 
 func (t *transmittable) terminalError() error {
@@ -163,6 +167,12 @@ func (t *transmittable) reserveSequence(p pdu.PDU, track bool, waiter chan trans
 		}
 		p.SetSequenceNumber(n)
 	}
+	// A synchronous caller may reuse its sequence after Request returns,
+	// while MarkWritten or Delete is still running (SMPP v3.4 §5.1.4).
+	// Keep the concrete type for stores and their window accounting.
+	if waiter != nil && t.tracks(p) {
+		p = storedRequestCopy(p)
+	}
 	r := t.newRequest(p)
 	if track {
 		if err := s.rememberLocked(r, waiter, t.tracks(p)); err != nil {
@@ -177,6 +187,32 @@ func (t *transmittable) reserveSequence(p pdu.PDU, track bool, waiter chan trans
 		t.highWater(n)
 	}
 	return r, nil
+}
+
+// Only the header needs independent storage. As with Submit, the caller
+// must leave shared payloads untouched while the store owns a reservation.
+func storedRequestCopy(p pdu.PDU) pdu.PDU {
+	switch c := p.(type) {
+	case *pdu.SubmitSM:
+		return new(*c)
+	case *pdu.DeliverSM:
+		return new(*c)
+	case *pdu.DataSM:
+		return new(*c)
+	case *pdu.SubmitMulti:
+		return new(*c)
+	case *pdu.EnquireLink:
+		return new(*c)
+	case *pdu.QuerySM:
+		return new(*c)
+	case *pdu.ReplaceSM:
+		return new(*c)
+	case *pdu.CancelSM:
+		return new(*c)
+	default:
+		// A custom PDU may contain locks and cannot be copied generically.
+		return p
+	}
 }
 
 func (s *requestOwnerState) rememberLocked(r Request, waiter chan transactionResult, stored bool) error {
@@ -422,12 +458,6 @@ func (t *transmittable) matchResponse(p pdu.PDU, decodeErr error) (ownedRequest,
 	return cur, true
 }
 
-func (t *transmittable) notifyRequest(r Request, started bool, outcome RequestOutcome, rtt time.Duration, err error) {
-	if h := t.settings.Observability.Hooks.OnRequest; h != nil {
-		h(RequestEvent{SessionID(t.owner), r.GetHeader().CommandID, r.GetSequenceNumber(), started, rtt, outcome, safeError(err)})
-	}
-}
-
 func (t *transmittable) complete(cur ownedRequest, p pdu.PDU, decodeErr error, at time.Time) time.Duration {
 	var rtt time.Duration
 	if !cur.WrittenAt.IsZero() {
@@ -442,6 +472,12 @@ func (t *transmittable) complete(cur ownedRequest, p pdu.PDU, decodeErr error, a
 		cause = ErrGenericNack
 	}
 	t.settings.metrics.RequestsCompleted.Add(1)
+	// Capture metadata and finish local housekeeping before waking a
+	// synchronous caller. Store operations still run after notification.
+	header := cur.GetHeader()
+	if !cur.stored {
+		forgetRequest(cur.Request)
+	}
 	if cur.waiter != nil {
 		result := transactionResult{response: p}
 		if cause != nil {
@@ -470,10 +506,10 @@ func (t *transmittable) complete(cur ownedRequest, p pdu.PDU, decodeErr error, a
 		} else {
 			forgetRequest(cur.Request)
 		}
-	} else {
-		forgetRequest(cur.Request)
 	}
-	t.notifyRequest(cur.Request, true, outcome, rtt, cause)
+	if h := t.settings.Observability.Hooks.OnRequest; h != nil {
+		h(RequestEvent{SessionID(t.owner), header.CommandID, header.SequenceNumber, true, rtt, outcome, safeError(cause)})
+	}
 
 	return rtt
 }
@@ -655,6 +691,6 @@ func (t *transmittable) keepalive(now time.Time) bool {
 	if err == nil {
 		t.activity.Store(t.now().UnixNano())
 	}
-	t.observeWrite(packet, wrote, err, time.Time{}, start, at)
+	t.observeWrite(packet.GetHeader(), wrote, err, time.Time{}, start, at)
 	return t.check(packet, wrote, err)
 }

@@ -228,8 +228,12 @@ func (t *transmittable) submit(ctx context.Context, p pdu.PDU, mode submitMode, 
 	}
 	// SMPP v3.4 §4.2, v5 §§2.3.5–6. Only the terminal path can
 	// deregister a session and exclude later traffic.
-	if p.GetHeader().CommandID == data.UNBIND {
+	id := p.GetHeader().CommandID
+	if id == data.UNBIND {
 		return r, ErrUnbindRequiresClose
+	}
+	if !t.conn.clientMaySend(id) {
+		return r, pdu.ErrInvalidPDU
 	}
 	if err = t.conn.validateOptionalParameters(p); err != nil {
 		return r, err
@@ -238,7 +242,7 @@ func (t *transmittable) submit(ctx context.Context, p pdu.PDU, mode submitMode, 
 	track := stored || waiter != nil
 	q := outboundPDU{ctx: ctx, pdu: p, native: waiter != nil, tracked: track}
 	var caller uint64
-	if uint32(p.GetHeader().CommandID)>>31 == 0 {
+	if uint32(id)>>31 == 0 {
 		if stored && t.lineage.orphaned.Load() {
 			t.reclaimDeadRequests()
 		}
@@ -267,6 +271,7 @@ func (t *transmittable) submit(ctx context.Context, p pdu.PDU, mode submitMode, 
 			return
 		}
 		q.request = r
+		q.pdu = r.PDU
 		defer func() {
 			if err == nil {
 				return
@@ -892,7 +897,10 @@ func (t *transmittable) writeQueued(q outboundPDU) (n int, err error) {
 		}
 	}
 	if started {
-		t.observeWrite(p, n, err, q.queuedAt, start, at)
+		// A fast response can return ownership of the request header to
+		// its caller before Write returns. Observe the immutable wire image.
+		h := pdu.ParseHeader([data.PDU_HEADER_SIZE]byte(q.frame))
+		t.observeWrite(h, n, err, q.queuedAt, start, at)
 	}
 	if err != nil {
 		var completed *completedRequestError
@@ -918,7 +926,7 @@ func (t *transmittable) writeQueued(q outboundPDU) (n int, err error) {
 	return n, nil
 }
 
-func (t *transmittable) observeWrite(p pdu.PDU, n int, err error, queued, start, end time.Time) {
+func (t *transmittable) observeWrite(h pdu.Header, n int, err error, queued, start, end time.Time) {
 	m := t.settings.metrics
 	m.BytesWritten.Add(int64(n))
 	outcome := OutcomeCompleted
@@ -931,7 +939,6 @@ func (t *transmittable) observeWrite(p pdu.PDU, n int, err error, queued, start,
 			outcome = OutcomePartialWrite
 		}
 	}
-	h := p.GetHeader()
 	var wait time.Duration
 	if !queued.IsZero() {
 		wait = start.Sub(queued)

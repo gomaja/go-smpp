@@ -90,6 +90,7 @@ func benchmarkParseFrames() []struct {
 		{"deliver_sm_udh", udhFrame(0x00000005, []byte{5, 0, 3, 7, 2, 1, 'A'}, true)},
 		{"enquire_link", benchmarkFrame(0x15, nil)},
 		{"submit_sm_resp", benchmarkFrame(0x80000004, []byte("0123456789\x00"))},
+		{"deliver_sm_resp", benchmarkFrame(0x80000005, []byte{0})},
 		{"submit_multi_resp", benchmarkFrame(0x80000021, []byte("mid\x00\x02\x01\x01a\x00\x00\x00\x00\x0b\x02\x09b\x00\x80\x00\x00\x01"))},
 	}
 }
@@ -107,8 +108,8 @@ func TestParseAllocationBudget(t *testing.T) {
 		t.Skip("allocation budgets are measured without race instrumentation")
 	}
 	budgets := map[string]float64{
-		"submit_sm": 28, "deliver_sm": 24, "deliver_sm_udh": 20, "enquire_link": 9,
-		"submit_sm_resp": 12, "submit_multi_resp": 18,
+		"submit_sm": 16, "deliver_sm": 13, "deliver_sm_udh": 12, "enquire_link": 3,
+		"submit_sm_resp": 7, "deliver_sm_resp": 6, "submit_multi_resp": 9,
 	}
 	for _, tc := range benchmarkParseFrames() {
 		t.Run(tc.name, func(t *testing.T) {

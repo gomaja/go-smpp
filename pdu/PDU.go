@@ -153,24 +153,35 @@ func (c *base) unmarshal(b *ByteBuffer, bodyReader func(*ByteBuffer) error, comm
 	return nil
 }
 
-func (c *base) unmarshalOptionalParam(optParam []byte) (err error) {
-	// SMPP v3.4 §§3.2.4.1, 5.1.3: invalid TLV framing is an
-	// optional-parameter stream error, not a lost PDU frame.
-	defer func() { err = withDecodeStatus(err, data.ESME_RINVOPTPARSTREAM) }()
-	var fields []Field
-	buf := NewBuffer(optParam)
-	for buf.Len() > 0 {
-		var field Field
-		if err = field.Unmarshal(buf); err == nil {
-			fields = append(fields, field)
-		} else {
-			return
+func (c *base) unmarshalOptionalParam(wire []byte) error {
+	// SMPP v3.4 §§3.2.4.1, 5.1.3. Check the whole stream before
+	// allocating or publishing any fields, including a partial final TLV.
+	count := 0
+	for rest := wire; len(rest) > 0; count++ {
+		n, ok := tlvSize(rest)
+		if !ok {
+			return withDecodeStatus(ErrBufferNotEnoughByteToRead, data.ESME_RINVOPTPARSTREAM)
 		}
+		rest = rest[n:]
+	}
+	fields := make([]Field, count)
+	values := make([]byte, len(wire)-4*count)
+	for i := range fields {
+		fields[i].Tag = Tag(endianese.Uint16(wire))
+		n := int(endianese.Uint16(wire[2:]))
+		if n > 0 {
+			// Own the values independently of the read buffer. Limit capacity
+			// so appending to a field cannot overwrite its neighbour.
+			fields[i].Data = values[:n:n]
+			copy(fields[i].Data, wire[4:4+n])
+			values = values[n:]
+		}
+		wire = wire[4+n:]
 	}
 	// SMPP v3.4 §4.7.1 Table 4-20: repeatable callbacks and their
 	// presentation/alpha tags are associated by occurrence order.
 	c.OptionalParameters = fields
-	return
+	return nil
 }
 
 // encodeFailure identifies a marshalling failure as ErrEncode while keeping only
@@ -338,6 +349,23 @@ func ParseFrame(r io.Reader, limit int) (pdu PDU, header Header, n int, err erro
 	if header.CommandLength < 16 || int(header.CommandLength) > limit {
 		err = fmt.Errorf("%w (%d): %w", ErrInvalidCommandLength, header.CommandLength, ErrInvalidPDU)
 		return
+	}
+
+	// SMPP v3.4 §§4.2, 4.11. A complete housekeeping header needs
+	// no body reader. Keep nonempty frames on the normal TLV path.
+	if header.CommandLength == data.PDU_HEADER_SIZE {
+		b := newEmptyBase()
+		b.Header = header
+		switch header.CommandID {
+		case data.ENQUIRE_LINK:
+			return &EnquireLink{base: b}, header, n, nil
+		case data.ENQUIRE_LINK_RESP:
+			return &EnquireLinkResp{base: b}, header, n, nil
+		case data.UNBIND:
+			return &Unbind{base: b}, header, n, nil
+		case data.UNBIND_RESP:
+			return &UnbindResp{base: b}, header, n, nil
+		}
 	}
 
 	// Allocate just the bounded body. Unmarshal consumes the already

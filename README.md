@@ -164,6 +164,10 @@ the connection closes with `ErrSequenceExhausted`.
 `Stats()` and `Settings.Observability` expose counters and metadata-only events.
 Hooks may run concurrently on different workers. Synchronize shared hook state.
 Treat submitted PDUs as immutable while the transport or store owns them.
+After a successful synchronous `Request` with a built-in message PDU, you
+can assign a new sequence to its header. A store can still hold shared
+message bytes, UDH elements and TLVs. Keep those and custom PDUs immutable
+until the reservation is released.
 
 `Session.IsAlive()` reports liveness. `Session.SessionStatus()` returns the
 typed `SessionActive` / `SessionClosed` status. `Session.GetSystemIDStatus` also
@@ -197,6 +201,10 @@ completes or times out.
 `closeBind` decision. With window tracking, response callbacks are separate;
 inbound requests use `OnReceivedPduRequest`, or these handlers and the default
 response path when it is nil. `OnRebind` reports a successful rebind.
+Return the matching response or a `generic_nack` with the original sequence.
+For a mismatched reply to a request that expects a response, the session
+sends a header-only `ESME_RSYSERR` with the original sequence (SMPP v3.4
+§§2.8, 4.3.1, 5.1.4).
 
 The default client path answers enquire_link and unbind. When `OnAllPDU` handles
 a request, or `OnReceivedPduRequest` runs without `EnableAutoRespond`, the
@@ -890,6 +898,14 @@ Server handlers cannot override the operations marked "Library handles".
 Disallowed requests receive a matching header-only `ESME_RINVBNDSTS` response;
 disallowed responses are dropped.
 
+Client binds carry both ESME and message-centre traffic by default, as SMPP
+v5 §2.4 permits for a routing entity. `WithStrictBindDirection(true)`
+enforces the negotiated role on submission and incoming requests. For
+example, RX then cannot submit messages and TX answers an incoming
+`deliver_sm` with `ESME_RINVBNDSTS`. Use `Close` for unbind. `outbind` is a
+one-way invitation to bind as a receiver on an open connection (SMPP
+v3.4 §2.2.1). The library provides its codec only.
+
 ### Shutdown
 
 `ServerSession.Close()` and `CloseSession(id)` stop admission and wait for an
@@ -933,8 +949,8 @@ content octets, while submit_sm permits 20 plus the terminator.
 | Call | Checks |
 | --- | --- |
 | `pdu.ValidateMaxima(p)` | Mandatory field maxima, including per-command addresses, message and destination lengths |
-| `pdu.Validate(p)` | v3.4 maxima and semantics, including timestamps, embedded NUL, UDH structure, destination count, payload exclusivity, SAR and typed TLVs |
-| `pdu.ValidateWith(p, pdu.ValidationProfileV5Compat)` | The semantic checks with valid deliver_sm times allowed and congestion_state limited to 0–100 |
+| `pdu.Validate(p)` | v3.4 maxima and semantics, including request sequence and status, message type, timestamps, embedded NUL, UDH, destination count, payload exclusivity, SAR and TLV widths |
+| `pdu.ValidateWith(p, pdu.ValidationProfileV5Compat)` | Shared PDUs with v5 limits of 255 message octets and 255 destinations, forwarding times, extended message types, states and TLV formats, and congestion_state in 0–100 |
 
 All three reject nil and typed-nil PDUs. Inspect joined
 `*pdu.ValidationError` values for the field, suggested status and cause.

@@ -537,6 +537,8 @@ func BenchmarkWindowRecoveryRound7ColdOwnLineageProgress(b *testing.B) {
 			firstGetDelay += store.firstGetAt.Load() - started.UnixNano()
 		}
 		for _, owner := range owners {
+			// Retiring a synthetic owner also indexed its store and lineage.
+			unindexRetired(owner.requestStore, owner.owner)
 			liveRequestOwners.Delete(owner.owner)
 		}
 	}

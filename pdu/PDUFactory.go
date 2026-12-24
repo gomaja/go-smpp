@@ -45,6 +45,8 @@ func CreatePDUFromCmdID(cmdID data.CommandIDType) (PDU, error) {
 }
 
 // The incoming header supplies its own sequence (SMPP v3.4 §5.1.4).
+// Message decoders replace every field. Avoid encoding a default empty
+// message or reserving list storage just to discard it on the first read.
 func createPDUForUnmarshal(id data.CommandIDType) (PDU, error) {
 	switch id {
 	case data.BIND_TRANSMITTER:
@@ -58,11 +60,13 @@ func createPDUForUnmarshal(id data.CommandIDType) (PDU, error) {
 	case data.OUTBIND:
 		return newOutbind(newEmptyBase()), nil
 	case data.SUBMIT_SM:
-		return newSubmitSM(newEmptyBase()), nil
+		return &SubmitSM{}, nil
 	case data.SUBMIT_MULTI:
-		return newSubmitMulti(newEmptyBase()), nil
+		return &SubmitMulti{}, nil
+	case data.SUBMIT_MULTI_RESP:
+		return &SubmitMultiResp{}, nil
 	case data.DELIVER_SM:
-		return newDeliverSM(newEmptyBase()), nil
+		return &DeliverSM{}, nil
 	case data.DATA_SM:
 		return newDataSM(newEmptyBase()), nil
 	case data.QUERY_SM:
@@ -70,7 +74,7 @@ func createPDUForUnmarshal(id data.CommandIDType) (PDU, error) {
 	case data.CANCEL_SM:
 		return newCancelSM(newEmptyBase()), nil
 	case data.REPLACE_SM:
-		return newReplaceSM(newEmptyBase()), nil
+		return &ReplaceSM{}, nil
 	case data.ENQUIRE_LINK:
 		return newEnquireLink(newEmptyBase()), nil
 	case data.ALERT_NOTIFICATION:

@@ -413,7 +413,7 @@ func (s *ServerSession) writeResponse(p pdu.PDU, timeout time.Duration, final bo
 	} else if s.transportFailure(err) {
 		s.closeTransport()
 	}
-	out.observeWrite(p, n, err, time.Time{}, start, time.Now())
+	out.observeWrite(p.GetHeader(), n, err, time.Time{}, start, time.Now())
 	return err
 }
 
@@ -422,16 +422,7 @@ func (s *ServerSession) writeResponse(p pdu.PDU, timeout time.Duration, final bo
 func (s *ServerSession) handlePDU(p pdu.PDU) (pdu.PDU, bool) {
 	var response pdu.PDU
 	var closeBind bool
-	seq := p.GetSequenceNumber()
-	fallback := func(status data.CommandStatusType) pdu.PDU {
-		if !p.CanResponse() {
-			return nil
-		}
-		r := p.GetResponse()
-		r.SetCommandStatus(status)
-		r.SetSequenceNumber(seq)
-		return headerOnlyResponse{r}
-	}
+	target := targetFor(p)
 	switch request := p.(type) {
 	case *pdu.Unbind:
 		// SMPP v5 §2.3.5. Admission precedes onUnbind, so local
@@ -450,9 +441,8 @@ func (s *ServerSession) handlePDU(p pdu.PDU) (pdu.PDU, bool) {
 			return nil, false
 		}
 		if !s.permitsInbound(p) {
-			response = fallback(data.ESME_RINVBNDSTS)
+			response = target.failure(data.ESME_RINVBNDSTS)
 		} else if s.config.OnPDU != nil {
-			expected := expectedResponse(p)
 			response, closeBind = s.config.OnPDU(s.Info(), p)
 			if closeBind {
 				closeBind = s.beginClose(CloseReasonHandlerRequested, ErrConnectionClosing)
@@ -463,12 +453,12 @@ func (s *ServerSession) handlePDU(p pdu.PDU) (pdu.PDU, bool) {
 			if s.closed.Load() {
 				return nil, false
 			}
-			if response != nil && (isNil(response) || expected == 0 || response.GetSequenceNumber() != seq || !responseMatchesExpected(response, expected)) {
-				s.server.reportWorkerError(s.contextError(fmt.Errorf("mismatched handler response: expected command %v or generic_nack with sequence %d", expected, seq)))
-				response = fallback(data.ESME_RSYSERR)
+			if response != nil && (isNil(response) || !target.matches(response.GetHeader())) {
+				s.server.reportWorkerError(s.contextError(fmt.Errorf("mismatched handler response: expected command %v or generic_nack with sequence %d", target.command, target.sequence)))
+				response = target.failure(data.ESME_RSYSERR)
 			}
 		} else {
-			response = fallback(data.ESME_RSYSERR)
+			response = target.failure(data.ESME_RSYSERR)
 		}
 	}
 	if response == nil {
@@ -483,7 +473,7 @@ func (s *ServerSession) handlePDU(p pdu.PDU) (pdu.PDU, bool) {
 	if err != nil {
 		s.reportResponseError(response, err)
 		if errors.Is(err, pdu.ErrEncode) {
-			replacement := fallback(data.ESME_RSYSERR)
+			replacement := target.failure(data.ESME_RSYSERR)
 			if replacement == nil {
 				return nil, false
 			}

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
+	"strings"
 
 	"github.com/gomaja/go-smpp/data"
 )
@@ -112,7 +114,7 @@ func (c *ByteBuffer) WriteBuffer(d *ByteBuffer) {
 
 func (c *ByteBuffer) writeString(st string, isCString bool, enc data.Encoding) (err error) {
 	defer func() { c.setError(err) }()
-	if isCString && bytes.IndexByte([]byte(st), 0) >= 0 {
+	if isCString && strings.IndexByte(st, 0) >= 0 {
 		return errEmbeddedTerminator
 	}
 	if len(st) > 0 {
@@ -134,7 +136,7 @@ func (c *ByteBuffer) writeString(st string, isCString bool, enc data.Encoding) (
 
 // WriteCString writes c-string.
 func (c *ByteBuffer) WriteCString(s string) error {
-	if bytes.IndexByte([]byte(s), 0) >= 0 {
+	if strings.IndexByte(s, 0) >= 0 {
 		err := errEmbeddedTerminator
 		c.setError(err)
 		return err
@@ -154,14 +156,13 @@ func (c *ByteBuffer) WriteCStringWithEnc(s string, enc data.Encoding) error {
 // ReadCString reads a frame-bounded C-Octet string without a length limit.
 // An unterminated string returns its remaining octets together with io.EOF.
 func (c *ByteBuffer) ReadCString() (st string, err error) {
-	buf, err := c.ReadBytes(0)
-	// Preserve every received octet. Mandatory fields still return EOF when
-	// unterminated; bind/submit responses deliberately tolerate a trailing EOF.
-	if err == nil && len(buf) > 0 {
-		buf = buf[:len(buf)-1]
+	// Copy only the string, without an intermediate terminated byte slice.
+	// SMPP v3.4 §3.1.1. Tolerant response readers still need the EOF text.
+	n := bytes.IndexByte(c.Bytes(), 0)
+	if n < 0 {
+		return string(c.Next(c.Len())), io.EOF
 	}
-	st = string(buf)
-	return
+	return string(c.Next(n + 1)[:n]), nil
 }
 
 // HexDump returns hex dump.

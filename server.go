@@ -690,12 +690,11 @@ func (s *ServerSession) preparePDU(p pdu.PDU) (pdu.PDU, error) {
 	if !hasOptionalParameters(p) {
 		return p, nil
 	}
-	b := pdu.NewBuffer(nil)
-	p.Marshal(b)
-	if err := b.Err(); err != nil {
-		return nil, pdu.NewEncodeError(p, err)
+	frame, err := s.connection.encodeFrame(p)
+	if err != nil {
+		return nil, err
 	}
-	copyPDU, err := pdu.Parse(bytes.NewReader(b.Bytes()))
+	copyPDU, err := pdu.Parse(bytes.NewReader(frame))
 	if err != nil {
 		return nil, s.contextError(err)
 	}

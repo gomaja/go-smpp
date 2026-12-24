@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gomaja/go-smpp/pdu"
@@ -147,6 +148,12 @@ func TestRequestRecoveryPreservesOtherLineage(t *testing.T) {
 }
 
 func TestRequestLedgerInvariantWithStoreFaults(t *testing.T) {
+	// Advance the short store deadlines only when the pipe and producers
+	// are blocked. Scheduler delays must not inject unseeded store failures.
+	synctest.Test(t, testRequestLedgerInvariantWithStoreFaults)
+}
+
+func testRequestLedgerInvariantWithStoreFaults(t *testing.T) {
 	const producers, perProducer = 4, 32
 	const total = producers * perProducer
 	store := &ledgerFaultRound7Store{DefaultStore: NewDefaultStore(), faults: make(map[int32]int, total)}

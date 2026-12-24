@@ -86,6 +86,7 @@ type connector struct {
 	tlsConfig                     *tls.Config
 	interfaceVersion              byte
 	allowUnadvertised             bool
+	strictBindDirection           bool
 	readBufferSize                int
 	newGenerator                  func() SequenceGenerator
 	invalid                       bool
@@ -282,6 +283,9 @@ func (cfg *connector) connect(ctx context.Context, bindReq *pdu.BindRequest) (c 
 		caps.OptionalParams = caps.EffectiveVersion >= data.SMPP_V34
 	}
 	c.capabilities = caps
+	if cfg.strictBindDirection {
+		c.clientBind = bindReq.CommandID
+	}
 	c.systemID = resp.SystemID
 	err = conn.SetDeadline(time.Time{})
 
@@ -416,6 +420,13 @@ func WithInterfaceVersion(v byte) connectorOption {
 
 func WithAllowUnadvertisedOptionalParams(allow bool) connectorOption {
 	return func(c *connector) { c.allowUnadvertised = allow }
+}
+
+// WithStrictBindDirection limits the session to the operations that SMPP v5
+// §2.4 Table 2-1 lists for an ESME on its bind type. It is off by default,
+// because a routing entity acts as ESME and message centre on one session.
+func WithStrictBindDirection(strict bool) connectorOption {
+	return func(c *connector) { c.strictBindDirection = strict }
 }
 
 func WithReadBufferSize(n int) connectorOption { return func(c *connector) { c.readBufferSize = n } }

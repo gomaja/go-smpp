@@ -100,7 +100,7 @@ func (c *BindResp) Unmarshal(b *ByteBuffer) error {
 		// bind_transmitter_resp and bind_receiver_resp PDUs omit the body.
 		// Accept all-zero padding from SMSC simulators without treating it as TLVs.
 		if c.isZeroPaddedFailedBindBody(w) {
-			_, _ = w.ReadN(w.Len())
+			w.Next(w.Len())
 		}
 		return nil
 	}, data.BIND_RECEIVER_RESP, data.BIND_TRANSMITTER_RESP, data.BIND_TRANSCEIVER_RESP)

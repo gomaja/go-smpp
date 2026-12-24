@@ -240,6 +240,18 @@ func (t *receivable) loop() {
 		if request && !t.replies.begin() {
 			return
 		}
+		if request && !t.conn.clientMayReceiveRequest(header.CommandID) {
+			// SMPP v3.4 §§2.3, 2.8, 5.1.3. A one-way command such as
+			// outbind has no corresponding response on a bound session.
+			t.settings.Observability.packet(event)
+			t.receivingError(fmt.Errorf("%w: command %v in this bind state", pdu.ErrInvalidPDU, header.CommandID))
+			ok := t.writeResponse(targetFor(p).failure(data.ESME_RINVBNDSTS), false)
+			t.replies.finish()
+			if !ok {
+				return
+			}
+			continue
+		}
 		if _, unbind := p.(*pdu.Unbind); unbind {
 			// SMPP v3.4 §4.2. Stop admission before dispatching any user hook.
 			if t.onUnbind != nil {
@@ -349,7 +361,7 @@ func (t *receivable) writeEncodedResponse(p pdu.PDU, frame []byte, final bool) b
 		if err == nil {
 			t.out.activity.Store(t.out.now().UnixNano())
 		}
-		t.out.observeWrite(p, n, err, time.Time{}, start, time.Now())
+		t.out.observeWrite(p.GetHeader(), n, err, time.Time{}, start, time.Now())
 	}
 	if err != nil {
 		if t.settings.OnSubmitError != nil {
@@ -363,17 +375,33 @@ func (t *receivable) writeEncodedResponse(p pdu.PDU, frame []byte, final bool) b
 	return true
 }
 
-// A custom PDU's Marshal can disagree with GetHeader. Require exactly one
-// response on the wire (SMPP v3.4 §§5.1.1–2, v5 §§3.2.1.1–2).
-func validResponseFrame(frame []byte) bool {
-	if len(frame) < data.PDU_HEADER_SIZE {
-		return false
-	}
-	h := pdu.ParseHeader([data.PDU_HEADER_SIZE]byte(frame))
-	return int(h.CommandLength) == len(frame) && uint32(h.CommandID)&0x80000000 != 0
+// SMPP v3.4 §§4.3.1, 5.1.2, 5.1.4 and v5 §4.7.24. Snapshot the
+// received identity before a handler can change the request.
+type replyTarget struct {
+	command  data.CommandIDType
+	sequence int32
 }
 
-func (t *receivable) respond(request, p pdu.PDU, closing bool) bool {
+func targetFor(p pdu.PDU) replyTarget {
+	return replyTarget{expectedResponse(p), p.GetSequenceNumber()}
+}
+
+func (target replyTarget) matches(h pdu.Header) bool {
+	return target.command != 0 && h.SequenceNumber == target.sequence &&
+		(h.CommandID == target.command || h.CommandID == data.GENERIC_NACK)
+}
+
+func (target replyTarget) failure(status data.CommandStatusType) pdu.PDU {
+	p, err := pdu.CreatePDUFromCmdID(target.command)
+	if err != nil {
+		return nil
+	}
+	p.SetCommandStatus(status)
+	p.SetSequenceNumber(target.sequence)
+	return headerOnlyResponse{p}
+}
+
+func (t *receivable) respond(target replyTarget, p pdu.PDU, closing bool) bool {
 	if closing && t.out != nil {
 		t.out.halt(ErrConnectionClosing)
 	}
@@ -396,8 +424,8 @@ func (t *receivable) respond(request, p pdu.PDU, closing bool) bool {
 	}
 	if err == nil {
 		frame, err = t.conn.encodeFrame(p)
-		if err == nil && !validResponseFrame(frame) {
-			err = fmt.Errorf("%w: expected a single encoded response", pdu.ErrInvalidPDU)
+		if err == nil && !target.matches(pdu.ParseHeader([data.PDU_HEADER_SIZE]byte(frame))) {
+			err = fmt.Errorf("%w: mismatched handler response", pdu.ErrInvalidPDU)
 		}
 		if err != nil {
 			t.settings.metrics.EncodeErrors.Add(1)
@@ -411,11 +439,8 @@ func (t *receivable) respond(request, p pdu.PDU, closing bool) bool {
 		// SMPP v3.4 §§2.8, 5.1.3 and v5 §3.2.1.3: an application
 		// response that cannot be sent still needs an error reply. Preserve
 		// the request sequence and the callback's close-after-response choice.
-		if request != nil && request.CanResponse() {
-			fallback := request.GetResponse()
-			fallback.SetCommandStatus(data.ESME_RSYSERR)
-			fallback.SetSequenceNumber(request.GetSequenceNumber())
-			return t.writeResponse(headerOnlyResponse{fallback}, closing)
+		if fallback := target.failure(data.ESME_RSYSERR); fallback != nil {
+			return t.writeResponse(fallback, closing)
 		}
 		return true
 	}
@@ -497,17 +522,18 @@ func (t *receivable) handleWindowPdu(p pdu.PDU) (closing bool) {
 	case *pdu.EnquireLink, *pdu.Unbind:
 		if t.settings.EnableAutoRespond {
 			_, closing = p.(*pdu.Unbind)
-			closing = t.respond(p, p.GetResponse(), closing) && closing
+			closing = t.respond(targetFor(p), p.GetResponse(), closing) && closing
 			return closing
 		}
 	}
 	if t.settings.OnReceivedPduRequest != nil {
 		var response pdu.PDU
+		target := targetFor(p)
 		invokeCallback(&t.callbacks, func() { response, closing = t.settings.OnReceivedPduRequest(p) })
 		if _, peerUnbind := p.(*pdu.Unbind); peerUnbind && t.onUnbind == nil {
 			closing = true
 		}
-		closing = t.respond(p, response, closing) && closing
+		closing = t.respond(target, response, closing) && closing
 	}
 	return closing
 }
@@ -515,11 +541,12 @@ func (t *receivable) handleWindowPdu(p pdu.PDU) (closing bool) {
 func (t *receivable) handleAllPdu(p pdu.PDU) (closing bool) {
 	if t.settings.OnAllPDU != nil && p != nil {
 		var response pdu.PDU
+		target := targetFor(p)
 		invokeCallback(&t.callbacks, func() { response, closing = t.settings.OnAllPDU(p) })
 		if _, peerUnbind := p.(*pdu.Unbind); peerUnbind && t.onUnbind == nil {
 			closing = true
 		}
-		closing = t.respond(p, response, closing) && closing
+		closing = t.respond(target, response, closing) && closing
 	}
 	return closing
 }
@@ -529,7 +556,7 @@ func (t *receivable) handleOrClose(p pdu.PDU) (closing bool) {
 		return false
 	}
 	_, closing = p.(*pdu.Unbind)
-	responded := p.CanResponse() && t.respond(p, p.GetResponse(), closing)
+	responded := p.CanResponse() && t.respond(targetFor(p), p.GetResponse(), closing)
 	t.notifyPDU(p, responded)
 	return closing
 }

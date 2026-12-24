@@ -68,6 +68,7 @@ func ValidateWith(p PDU, profile ValidationProfile) error {
 		v.addresses(c.SourceAddr, c.DestAddr, 21)
 		v.times(c.ScheduleDeliveryTime, c.ValidityPeriod, 17)
 		v.message(c.Message, c.EsmClass)
+		v.esmClass(c.EsmClass, true)
 	case *DeliverSM:
 		v.service(c.ServiceType)
 		v.addresses(c.SourceAddr, c.DestAddr, 21)
@@ -79,8 +80,11 @@ func ValidateWith(p PDU, profile ValidationProfile) error {
 		}
 		v.times(c.ScheduleDeliveryTime, c.ValidityPeriod, maximum)
 		v.message(c.Message, c.EsmClass)
+		v.esmClass(c.EsmClass, false)
 	case *DataSM:
 		v.udhi = c.EsmClass&data.SM_UDH_GSM != 0
+		// Direction is unknown here. Accept types used in either direction.
+		v.esmClass(c.EsmClass, false)
 		v.service(c.ServiceType)
 		v.addresses(c.SourceAddr, c.DestAddr, 65)
 	case *AlertNotification:
@@ -91,11 +95,12 @@ func ValidateWith(p PDU, profile ValidationProfile) error {
 		v.address("source_addr", c.SourceAddr, 21, data.ESME_RINVSRCADR)
 		v.times(c.ScheduleDeliveryTime, c.ValidityPeriod, 17)
 		v.message(c.Message, c.EsmClass)
+		v.esmClass(c.EsmClass, true)
 		// SMPP v3.4 §5.2.24, number_of_dests.
 		if profile != ValidationProfileMaxima && len(c.DestAddrs.l) == 0 {
 			v.reject("number_of_dests", data.ESME_RINVNUMDESTS, errors.New("at least one destination required"))
 		}
-		v.length("number_of_dests", len(c.DestAddrs.l), 254, data.ESME_RINVNUMDESTS)
+		v.length("number_of_dests", len(c.DestAddrs.l), v.octetLimit(), data.ESME_RINVNUMDESTS)
 		for i, d := range c.DestAddrs.l {
 			if d.IsDistributionList() {
 				v.cstring(fmt.Sprintf("dest_addr[%d].dl_name", i), d.dl.name, 21, data.ESME_RINVDLNAME)
@@ -132,6 +137,7 @@ func ValidateWith(p PDU, profile ValidationProfile) error {
 		v.message(c.Message, 0)
 	}
 	if profile != ValidationProfileMaxima {
+		v.header(p.GetHeader())
 		v.optional(p)
 	}
 	return errors.Join(v.errors...)
@@ -226,5 +232,5 @@ func (v *validator) message(m ShortMessage, esm byte) {
 	}
 	length := header + len(m.messageData)
 	v.hasShortMessage = length > 0
-	v.length("short_message", length, data.SM_MSG_LEN, data.ESME_RINVMSGLEN)
+	v.length("short_message", length, v.octetLimit(), data.ESME_RINVMSGLEN)
 }

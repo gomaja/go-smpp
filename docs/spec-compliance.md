@@ -84,7 +84,7 @@ accepted traffic. Use `ValidateMaxima` for strict field maxima and `Validate` fo
 | Field | Receive | Marshal/send | Construction / Validate | Reason |
 | --- | --- | --- | --- | --- |
 | C-Octet strings, including credentials | Any NUL-terminated frame-bounded octets | Any length within MAX_PDU_LEN; embedded NUL rejected | Address setter: 64 content octets; list-name setter: 20. Validate: per-PDU v3.4 maxima | Preserve long credentials and forwarded peer fields |
-| sm_length / number_of_dests | 0–255 with all bytes/entries present | At most 255 | Message setters / destination Add: 254; Validate: 254 | One-octet wire fields permit 255 |
+| sm_length / number_of_dests | 0–255 with all bytes/entries present | At most 255 | Message setters, destination Add and Validate allow 254. V5Compat allows 255 | One-octet wire fields permit 255 |
 | Segment count / TLV value length | Structurally bounded | At most 255 segments / 65535 TLV octets | Construction bounds enforced | Wire representation limits |
 | Response body | Missing body tolerated; bind/submit/data/deliver trailing unterminated string tolerated | Normal body emission, or header-only error normalization | Validate examines supplied fields | Avoid dropped binds and duplicate submission retries |
 | Message, TLV, UDH and mandatory-body framing | Structural errors return DecodeError | Framing and MAX_PDU_LEN enforced | Structural bounds enforced | Keep field boundaries intact |
@@ -222,6 +222,17 @@ alert_notification require RX/TRX (§§2.3–2.7, 4.6, 4.12 and v5 §2.4).
 A handler response must echo the request sequence and expected command
 or generic_nack (§§2.8, 4.3.1, 5.1.4). Mismatches follow the header-only
 error fallback even when the handler requested closure.
+
+Both ends capture the expected command and sequence before the callback.
+Sessions check that the encoded length matches the frame and that command,
+status and sequence match the supplied header (v3.4 §§5.1.1–4, v5 §3.2.1).
+This also applies before legacy TLV removal. With
+`WithStrictBindDirection(true)`, client binds check outbound commands and
+inbound requests against the negotiated role. An invalid request with a
+corresponding response gets `ESME_RINVBNDSTS`. The check is off by default,
+because a routing entity acts as ESME and message centre (v5 §2.4).
+One-way commands such as `outbind` have no response. The `outbind` codec
+represents the invitation preceding a receiver bind (v3.4 §2.2.1).
 
 | Inbound ESME operation | TX | RX | TRX |
 | --- | --- | --- | --- |
@@ -375,9 +386,22 @@ deliver_sm_resp message_id must be NULL (Tables 4-18/4-19).
 
 `ValidateWith` selects `ValidationProfileMaxima`, `ValidationProfileV34`
 (the `Validate` default) or `ValidationProfileV5Compat`. Each rejects nil
-PDUs. Semantic checks cover embedded NUL, encoded UDH bounds, 1–254
-destinations (§5.2.24), mutual exclusion of nonempty short_message and
-message_payload (§§4.4.1, 4.6.1, 5.3.2.32), time syntax and typed TLVs.
+PDUs. Both semantic profiles check request status and sequence, generic_nack
+status and message type bits independently of UDHI (v3.4 §§4.3.1, 5.1.3–4,
+5.2.12 and v5 §§3.2.1.3, 4.7.12, 4.7.24). Response templates may have
+sequence zero until paired. The profiles also check embedded NUL, UDH
+bounds, time syntax, TLV lengths and mutual exclusion of nonempty
+short_message and message_payload (§§4.4.1, 4.6.1, 5.3.2.32).
+
+V34 allows up to 254 message octets and 1–254 destinations (§§5.2.21–24).
+V5Compat allows up to 255 message octets and 1–255 destinations (v5
+§§4.7.17, 4.7.26, 4.7.28), scheduled and skipped states on delivery and
+data messages, and the extended alert and validity formats (v5 §§4.7.15,
+4.8.4.2, 4.8.4.37, 4.8.4.41). Table 4-62 says zero in the Length row
+but defines both zero and one octet in the Value row. V5Compat accepts
+both, with alert modes 0–3 for the one-octet form. V34 requires zero
+octets (§5.3.2.41).
+
 V5Compat accepts valid deliver_sm times for forwarding to another message
 centre (v5 Table 4-22, §§4.7.23.1–2) and checks congestion_state
 (v5 §4.8.4.18, tag `0x0428`, one octet in 0–100). This choice never
@@ -401,6 +425,8 @@ SAR requires a two-octet reference and one-octet total and sequence, with
 Callback numbers carry one mode octet, TON, NPI and 1–16 digit octets
 (§5.3.2.36). `MessagePayload` returns owned bytes even when used for forwarding.
 Unknown tags and raw ordering remain available on the PDU (§3.2.4.1).
+Decoded values are detached from the input. Appending to one field cannot
+overwrite a later field, including a duplicate of the same tag.
 
 SMPP v3.4 §3.1 defines C-Octet strings as ASCII followed by NUL, but the field
 codecs preserve non-ASCII non-NUL octets used in Latin-1/UTF-8 alphanumeric

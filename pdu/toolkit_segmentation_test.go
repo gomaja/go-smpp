@@ -87,13 +87,16 @@ func TestToolkitDifferential(t *testing.T) {
 	for _, wide := range []bool{false, true} {
 		for _, tc := range []struct {
 			name  string
+			id    byte
 			enc   data.Encoding
 			dcs   tpdu.DCS
 			input []byte
 		}{
-			{"binary", data.BINARY8BIT1, 4, bytes.Repeat([]byte{0xfe, 0x81}, 200)},
-			{"gsm", data.GSM7BIT, 0, bytes.Repeat([]byte{'A'}, 400)},
-			{"utf16", data.UCS2, 8, bytes.Repeat([]byte{0, 'A'}, 200)},
+			// TS 31.115 §4.1 restricts CPI/RPI (0x70/0x71) to uncompressed 8-bit data;
+			// use 0x72 for non-8-bit alphabets to compare first-segment toolkit placement.
+			{"binary", 0x71, data.BINARY8BIT1, 4, bytes.Repeat([]byte{0xfe, 0x81}, 200)},
+			{"gsm", 0x72, data.GSM7BIT, 0, bytes.Repeat([]byte{'A'}, 400)},
+			{"utf16", 0x72, data.UCS2, 8, bytes.Repeat([]byte{0, 'A'}, 200)},
 		} {
 			t.Run(fmt.Sprintf("%s/wide=%t", tc.name, wide), func(t *testing.T) {
 				width := ReferenceWidth8Bit
@@ -121,12 +124,12 @@ func TestToolkitDifferential(t *testing.T) {
 						copy(tc.input[off:], []byte{0xd8, 0x3d, 0xde, 0x01})
 					}
 				}
-				template, err := tpdu.NewDeliver(tc.dcs, tpdu.WithUDH(tpdu.UserDataHeader{{ID: 0x71}}))
+				template, err := tpdu.NewDeliver(tc.dcs, tpdu.WithUDH(tpdu.UserDataHeader{{ID: tc.id}}))
 				require.NoError(t, err)
 				want, err := template.Segment(tc.input, options...)
 				require.NoError(t, err)
 				var m ShortMessage
-				require.NoError(t, m.SetUDH(UDH{{ID: 0x71}}))
+				require.NoError(t, m.SetUDH(UDH{{ID: tc.id}}))
 				require.NoError(t, m.SetLongMessageDataWithEncoding(tc.input, tc.enc))
 				parts, err := m.SplitWithOptions(SplitOptions{ReferenceWidth: width, References: &testReferences{value: 1}})
 				require.NoError(t, err)
